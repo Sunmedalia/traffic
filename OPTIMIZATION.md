@@ -128,14 +128,17 @@ python3 scripts/impact.py \
 
 本节只有代码与自动化回归，没有实机、高负载或长压验证，不宣称业务侧收益。
 
-- **断点只写入目标进程**。新补丁 `ecapture-v2.9.1-pid-attach.patch`（能力 `pid_attach_v1`，参数 `--traffic-pid-attach`，需配合 `--traffic-scope-file`）把 OpenSSL uprobe 移出 ebpfmanager。原先 uprobe 为系统级挂载，映射同一 libssl 文件的每个进程都会被写入断点：PID 白名单只在 BPF 程序里过滤，非目标进程每次 SSL_read/SSL_write 仍多一次陷入。现在每个钩子定义一个 tracefs uprobe 事件，BPF 程序只挂在 eCapture 自身进程的承载 perf 事件上；每个目标进程各开一个禁用的过滤事件，内核 trace_uprobe 过滤器只在这些进程的地址空间安装断点。所有进程共享同一个 consumer，每次命中只运行一次程序。没有采用 cilium/ebpf 的逐 PID PMU 挂载，因为那样每个 PID 都会在同一地址新增一个 consumer，目标进程的每次命中都要依次检查全部过滤器。
+- **断点只写入目标进程**。新补丁 `ecapture-v2.9.1-pid-attach.patch`（能力 `pid_attach_v1`，参数 `--traffic-pid-attach`，需配合 `--traffic-scope-file`）把 OpenSSL uprobe 移出 ebpfmanager。原先 uprobe 为系统级挂载，映射同一 libssl 文件的每个进程都会被写入断点：PID 白名单只在 BPF 程序里过滤，非目标进程每次 SSL_read/SSL_write 仍多一次陷入。现在每个钩子定义一个 tracefs uprobe 事件，BPF 程序只挂在 eCapture 自身进程的承载 perf 事件上；每个目标进程各开一个禁用的过滤事件，内核 trace_uprobe 过滤器只在这些进程的地址空间安装断点。所有进程共享同一个 consumer，每次命中只运行一次程序。没有采用 cilium/ebpf 的逐 PID PMU 挂载，因为那样每个 PID 都会在同一地址新增一个 consumer。单个 consumer 的过滤器仍按事件逐个比较，目标进程每次命中的开销随目标进程数增加，见下面的进程数上限。
 - **随 PID 白名单增删，打开后再核对启动时间**。打开过滤事件后，再核对 `/proc/PID/stat` 的启动时间：PID 已被复用或进程已退出时关闭事件，避免把断点装进无关进程。
-- **退回不降低覆盖**。tracefs 不可用时按上游方式系统级挂载。之后某个进程无法加入时，先在同一组事件上打开 pid -1 过滤事件切换为系统级，再关闭逐进程事件，期间既无空窗也不会重复运行程序。连系统级也失败时才走原有的 `scope-error` 缺口与重启路径。采集器把退回原因写入 `status.json` 的 `errors`。
-- **未覆盖**：kprobe（connect、accept、`tcp_recvmsg`、`tcp_v4_destroy_sock`）只能系统级挂载，对主机上所有相应调用生效；过滤事件挂在目标进程主线程，主线程先于其他线程退出时断点会被移除。
+- **退回系统级**。tracefs 不可用，或启动时逐进程与同组系统级事件都失败，按上游方式系统级挂载。之后某个进程无法加入时，先在同一组事件上打开 pid -1 过滤事件切换为系统级，再关闭逐进程事件，期间既无空窗也不会重复运行程序。描述符或内存耗尽（EMFILE/ENFILE/ENOMEM）时没有余量先开系统级事件，改为逐个释放进程的事件，够用即止，释放的进程在切换完成前短暂没有断点，数量写入退回原因。仍失败时走原有的 `scope-error` 缺口与重启路径。采集器把退回原因写入 `status.json` 的 `errors`。
+- **进程数上限 64**。依据 6.12 内核源码：命中时 `uprobe_perf_filter` 逐个比较该钩子的过滤事件；每打开一个事件，`register_for_each_vma` 都要独占 `dup_mmap_sem`（期间不能 fork）并依次锁住映射该库的每个进程，总开销随进程数平方增长。系统级事件只需检查一个计数。超过上限即改为系统级并记录。64 是保守取值，两种方式的实际开销没有测量。
+- **主线程已退出的目标不再静默跳过**。内核对已退出的主线程返回 ESRCH，原先一律当作进程已退出。现在进程的启动时间未变且约 200 毫秒后仍有其他线程时，改为系统级并记录。
+- **清理残留事件定义**。eCapture 被 SIGKILL 时 tracefs 事件定义会留下（没有断点，但引用库文件及其挂载）。采集器在它退出后清理；采集器同时被终止时，仍由下次采集的 eCapture 清理。
+- **未覆盖**：kprobe（connect、accept、`tcp_recvmsg`、`tcp_v4_destroy_sock`）只能系统级挂载，对主机上所有相应调用生效；过滤事件挂在目标进程主线程，挂载之后主线程先于其他线程退出时断点会被移除。
 
-自动化：补丁树单测（偏移计算与映射代码比对、白名单增删、PID 复用、退回顺序、建立失败清理）在 CI 的 `ecapture-patches` 任务中运行；内核行为测试 `TestTrafficPIDAttachKernel` 需要 root，默认跳过。
+自动化：补丁树单测（偏移计算与映射代码比对、白名单增删、PID 复用、退回顺序、描述符耗尽、进程数上限、主线程已退出、建立失败清理）在 CI 的 `ecapture-patches` 任务中运行；内核行为测试 `TestTrafficPIDAttachKernel` 需要 root，默认跳过。
 
-2026-11-28 在开发机（Debian 13，内核 6.12，x86_64）以 root 运行 `TestTrafficPIDAttachKernel` 通过。测试对象为 libc 上的 `swab` 与 `write`：只有列入的进程被写入断点；系统级退回后其他进程也被写入；关闭后两者都恢复原字节，tracefs 无残留事件；挂在承载事件上的程序只为列入的进程运行，其他进程和测试进程本身都没有命中记录。该样本只验证内核机制，未使用完整 eCapture 构建，也未接真实站点、nginx 或 OpenSSL，ARM64、旧内核与其他发行版仍待验证。
+2026-11-28 在开发机（Debian 13，内核 6.12，x86_64）以 root 运行 `TestTrafficPIDAttachKernel` 通过。测试对象为 libc 上的 `swab` 与 `write`：只有列入的进程被写入断点；系统级退回后其他进程也被写入；关闭后两者都恢复原字节，tracefs 无残留事件；挂在承载事件上的程序只为列入的进程运行，其他进程和测试进程本身都没有命中记录。该样本只验证内核机制，未使用完整 eCapture 构建，也未接真实站点、nginx 或 OpenSSL，ARM64、旧内核与其他发行版仍待验证。此后新增的描述符耗尽、进程数上限、主线程已退出和残留清理只有单测，没有再以 root 运行。
 
 ## 尚未完成的计划项
 

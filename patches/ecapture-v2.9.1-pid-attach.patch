@@ -90,10 +90,10 @@ index a90da09..58857fd 100644
  		Maps:   maps,
 diff --git a/internal/probe/openssl/traffic_pid_attach.go b/internal/probe/openssl/traffic_pid_attach.go
 new file mode 100644
-index 0000000..8da59d1
+index 0000000..17e6716
 --- /dev/null
 +++ b/internal/probe/openssl/traffic_pid_attach.go
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,563 @@
 +package openssl
 +
 +// Per-process OpenSSL uprobes (--traffic-pid-attach).
@@ -116,6 +116,8 @@ index 0000000..8da59d1
 +// Coverage never drops below upstream: if tracefs cannot be set up the probe
 +// attaches upstream-style system-wide links, and if a target cannot be added
 +// later the events become system-wide before any per-process event closes.
++// Only when descriptors or memory are exhausted do single processes give up
++// their events first, to make room; the reason then says so.
 +
 +import (
 +	"debug/elf"
@@ -128,6 +130,7 @@ index 0000000..8da59d1
 +	"strings"
 +	"sync"
 +	"syscall"
++	"time"
 +	"unsafe"
 +
 +	manager "github.com/gojue/ebpfmanager"
@@ -148,7 +151,18 @@ index 0000000..8da59d1
 +	openCarrier(id uint64, pid int, program trafficProgram) (int, error)
 +	closeEvent(fd int) error
 +	startTicks(pid uint32) (uint64, error)
++	// outlivesLeader reports a process that still runs threads although its
++	// main thread, which a per-process event needs, has exited.
++	outlivesLeader(pid uint32, ticks uint64) (bool, error)
 +}
++
++// trafficMaxAttachedProcesses bounds per-process attachment. The kernel walks
++// the events of a hook on every hit in a target, and opening each one blocks
++// forks briefly and locks every process mapping the library in turn, so the
++// cost of attaching grows with the square of the process count. Beyond the
++// bound system-wide events, whose filter is a single check, are the lighter
++// choice. The value is a conservative default, not a measured break-even.
++const trafficMaxAttachedProcesses = 64
 +
 +type trafficHook struct {
 +	name    string
@@ -297,6 +311,9 @@ index 0000000..8da59d1
 +	for _, entry := range scope {
 +		wanted[entry.PID] = entry.StartTicks
 +	}
++	if len(wanted) > trafficMaxAttachedProcesses {
++		return a.fallBackLocked(fmt.Sprintf("%d processes exceed the per-process limit of %d", len(wanted), trafficMaxAttachedProcesses))
++	}
 +	for pid, process := range a.pids {
 +		if ticks, ok := wanted[pid]; !ok || ticks != process.ticks {
 +			a.closeFDs(process.fds)
@@ -319,13 +336,21 @@ index 0000000..8da59d1
 +}
 +
 +// addProcess returns nil fds when the process exited or its PID now belongs
-+// to another process; the BPF scope drops such a PID anyway.
++// to another process; the BPF scope drops such a PID anyway. A process that
++// runs on without its main thread is still in scope and is an error.
 +func (a *trafficPIDAttacher) addProcess(pid uint32, ticks uint64) ([]int, error) {
 +	fds := make([]int, 0, len(a.hooks))
 +	for _, hook := range a.hooks {
 +		fd, err := a.kernel.openEvent(hook.id, int(pid))
 +		if errors.Is(err, syscall.ESRCH) {
 +			a.closeFDs(fds)
++			alive, err := a.kernel.outlivesLeader(pid, ticks)
++			if err != nil {
++				return nil, fmt.Errorf("check threads: %w", err)
++			}
++			if alive {
++				return nil, errors.New("main thread exited while other threads run")
++			}
 +			return nil, nil
 +		}
 +		if err != nil {
@@ -348,17 +373,46 @@ index 0000000..8da59d1
 +	return fds, nil
 +}
 +
-+// fallBackLocked opens the system-wide events first, so the website's
-+// processes stay covered, then drops the per-process events.
-+func (a *trafficPIDAttacher) fallBackLocked(reason string) (string, error) {
++// openSystem opens one system-wide event per hook, or none.
++func (a *trafficPIDAttacher) openSystem() ([]int, error) {
 +	opened := make([]int, 0, len(a.hooks))
 +	for _, hook := range a.hooks {
 +		fd, err := a.kernel.openEvent(hook.id, -1)
 +		if err != nil {
 +			a.closeFDs(opened)
-+			return "", fmt.Errorf("%s; system-wide fallback for %s failed: %w", reason, hook.name, err)
++			return nil, fmt.Errorf("%s: %w", hook.name, err)
 +		}
 +		opened = append(opened, fd)
++	}
++	return opened, nil
++}
++
++func trafficResourceExhausted(err error) bool {
++	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) || errors.Is(err, syscall.ENOMEM)
++}
++
++// fallBackLocked opens the system-wide events first, so the website's
++// processes stay covered, then drops the per-process events. With no
++// descriptors or memory left for that, one process after another gives up its
++// events, as many as the system-wide ones need; those processes have no hooks
++// until the system-wide events open a moment later.
++func (a *trafficPIDAttacher) fallBackLocked(reason string) (string, error) {
++	opened, err := a.openSystem()
++	released := 0
++	for trafficResourceExhausted(err) && len(a.pids) > 0 {
++		for pid, process := range a.pids {
++			a.closeFDs(process.fds)
++			delete(a.pids, pid)
++			break
++		}
++		released++
++		opened, err = a.openSystem()
++	}
++	if err != nil {
++		return "", fmt.Errorf("%s; system-wide fallback failed: %w", reason, err)
++	}
++	if released > 0 {
++		reason += fmt.Sprintf("; %d processes were briefly without hooks", released)
 +	}
 +	a.system = opened
 +	for pid, process := range a.pids {
@@ -517,22 +571,61 @@ index 0000000..8da59d1
 +	return trafficProcessStartTicks("/proc", pid)
 +}
 +
-+// trafficProcessStartTicks reads field 22 of /proc/PID/stat, the start time
-+// the collector writes into the scope file.
-+func trafficProcessStartTicks(root string, pid uint32) (uint64, error) {
++// An exiting process also loses its main thread before its other threads, so
++// only one that stays in that state for a while counts.
++const (
++	trafficLeaderChecks   = 5
++	trafficLeaderInterval = 50 * time.Millisecond
++)
++
++func (t *trafficTracefs) outlivesLeader(pid uint32, ticks uint64) (bool, error) {
++	return trafficOutlivesLeader("/proc", pid, ticks, time.Sleep)
++}
++
++func trafficOutlivesLeader(root string, pid uint32, ticks uint64, sleep func(time.Duration)) (bool, error) {
++	for check := 0; check < trafficLeaderChecks; check++ {
++		if check > 0 {
++			sleep(trafficLeaderInterval)
++		}
++		threads, live, err := trafficProcessStat(root, pid)
++		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
++			return false, nil
++		}
++		if err != nil {
++			return false, err
++		}
++		if live != ticks || threads <= 1 {
++			return false, nil
++		}
++	}
++	return true, nil
++}
++
++// trafficProcessStat reads the thread count and the start time, which the
++// collector writes into the scope file: fields 20 and 22 of /proc/PID/stat.
++func trafficProcessStat(root string, pid uint32) (threads, ticks uint64, err error) {
 +	data, err := os.ReadFile(filepath.Join(root, strconv.FormatUint(uint64(pid), 10), "stat"))
 +	if err != nil {
-+		return 0, err
++		return 0, 0, err
 +	}
 +	end := strings.LastIndexByte(string(data), ')')
 +	if end < 0 {
-+		return 0, errors.New("malformed process stat")
++		return 0, 0, errors.New("malformed process stat")
 +	}
 +	fields := strings.Fields(string(data)[end+1:])
 +	if len(fields) < 20 {
-+		return 0, errors.New("short process stat")
++		return 0, 0, errors.New("short process stat")
 +	}
-+	return strconv.ParseUint(fields[19], 10, 64)
++	if threads, err = strconv.ParseUint(fields[17], 10, 64); err != nil {
++		return 0, 0, err
++	}
++	ticks, err = strconv.ParseUint(fields[19], 10, 64)
++	return threads, ticks, err
++}
++
++func trafficProcessStartTicks(root string, pid uint32) (uint64, error) {
++	_, ticks, err := trafficProcessStat(root, pid)
++	return ticks, err
 +}
 +
 +// removeStale drops trace events left by a traffic eCapture that died without
@@ -810,10 +903,10 @@ index 0000000..1fa0a65
 +}
 diff --git a/internal/probe/openssl/traffic_pid_attach_probe.go b/internal/probe/openssl/traffic_pid_attach_probe.go
 new file mode 100644
-index 0000000..cb0c500
+index 0000000..e16569a
 --- /dev/null
 +++ b/internal/probe/openssl/traffic_pid_attach_probe.go
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,166 @@
 +package openssl
 +
 +import (
@@ -851,6 +944,12 @@ index 0000000..cb0c500
 +// scope maps hold the first PID set, and before the probe reports ready.
 +func (p *Probe) attachTrafficUprobes(ctx context.Context, scope *trafficScopeMaps) error {
 +	attacher, err := p.newTrafficKernelAttacher()
++	var reason string
++	if err == nil {
++		if reason, err = attacher.reconcile(scope.current.PIDs); err != nil {
++			attacher.close()
++		}
++	}
 +	if err != nil {
 +		p.Logger().Warn().Err(err).Msg("per-process OpenSSL uprobes unavailable; attaching system-wide")
 +		if err := p.attachSystemUprobes(); err != nil {
@@ -858,11 +957,6 @@ index 0000000..cb0c500
 +		}
 +		p.publishTrafficControl(ctx, trafficAttachModeSystem+trafficControlReason(err))
 +		return nil
-+	}
-+	reason, err := attacher.reconcile(scope.current.PIDs)
-+	if err != nil {
-+		attacher.close()
-+		return err
 +	}
 +	p.pidAttach = attacher
 +	if reason != "" {
@@ -981,10 +1075,10 @@ index 0000000..cb0c500
 +}
 diff --git a/internal/probe/openssl/traffic_pid_attach_test.go b/internal/probe/openssl/traffic_pid_attach_test.go
 new file mode 100644
-index 0000000..709ef7f
+index 0000000..417a26f
 --- /dev/null
 +++ b/internal/probe/openssl/traffic_pid_attach_test.go
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,520 @@
 +package openssl
 +
 +import (
@@ -996,6 +1090,7 @@ index 0000000..709ef7f
 +	"strings"
 +	"syscall"
 +	"testing"
++	"time"
 +
 +	manager "github.com/gojue/ebpfmanager"
 +)
@@ -1016,6 +1111,8 @@ index 0000000..709ef7f
 +	events         map[int]fakeAttachEvent
 +	ticks          map[uint32]uint64
 +	openErr        map[int]error // by pid
++	maxEvents      int           // open events allowed, like RLIMIT_NOFILE; 0 is unlimited
++	leaderless     map[uint32]bool
 +	carrierErr     map[uint64]error
 +	log            []string
 +}
@@ -1052,6 +1149,9 @@ index 0000000..709ef7f
 +	if err := k.openErr[pid]; err != nil {
 +		return -1, err
 +	}
++	if k.maxEvents > 0 && len(k.events) >= k.maxEvents {
++		return -1, syscall.EMFILE
++	}
 +	return k.open(id, pid, 0), nil
 +}
 +
@@ -1078,6 +1178,10 @@ index 0000000..709ef7f
 +		return 0, os.ErrNotExist
 +	}
 +	return ticks, nil
++}
++
++func (k *fakeAttachKernel) outlivesLeader(pid uint32, ticks uint64) (bool, error) {
++	return k.leaderless[pid] && k.ticks[pid] == ticks, nil
 +}
 +
 +// filterPIDs lists the filter-only events per pid.
@@ -1298,7 +1402,127 @@ index 0000000..709ef7f
 +	}
 +}
 +
-+// If even the system-wide events fail, the per-process events stay and the
++// Running out of descriptors is the very case that needs the fallback, and
++// leaves none for its events: processes give up theirs until those fit.
++func TestTrafficPIDAttacherFallsBackWithoutDescriptors(t *testing.T) {
++	kernel := newFakeAttachKernel()
++	attacher := newTestAttacher(t, kernel)
++	var scope []trafficScopePID
++	for pid := uint32(1); pid <= 50; pid++ {
++		kernel.ticks[pid] = 100
++		scope = append(scope, trafficScopePID{pid, 100})
++	}
++	kernel.maxEvents = 41 // two carriers, 19 processes and one event
++	reason, err := attacher.reconcile(scope)
++	if err != nil || !strings.Contains(reason, "too many open files") || !strings.HasSuffix(reason, "; 1 processes were briefly without hooks") {
++		t.Fatalf("reason %q, err %v", reason, err)
++	}
++	if got := kernel.filterPIDs(); len(got) != 1 || got[-1] != 2 {
++		t.Fatalf("after fallback %v", got)
++	}
++	attacher.close()
++	if len(kernel.events) != 0 {
++		t.Fatalf("left events %v", kernel.events)
++	}
++
++	// No room even after every process gave up its events.
++	kernel = newFakeAttachKernel()
++	attacher = newTestAttacher(t, kernel)
++	kernel.ticks = map[uint32]uint64{1: 100, 2: 100}
++	kernel.maxEvents = 4
++	kernel.openErr[-1] = syscall.ENOMEM
++	if reason, err := attacher.reconcile([]trafficScopePID{{1, 100}, {2, 100}}); err == nil || reason != "" || len(kernel.filterPIDs()) != 0 {
++		t.Fatalf("reason %q, err %v, events %v", reason, err, kernel.filterPIDs())
++	}
++	// The caller cleared the scope; a later update starts over.
++	delete(kernel.openErr, -1)
++	if reason, err := attacher.reconcile([]trafficScopePID{{1, 100}}); err != nil || reason != "" || kernel.filterPIDs()[1] != 2 {
++		t.Fatalf("retry: %q %v %v", reason, err, kernel.filterPIDs())
++	}
++	attacher.close()
++}
++
++// Every hit walks the per-process events, so large groups go system-wide.
++func TestTrafficPIDAttacherBoundsProcesses(t *testing.T) {
++	kernel := newFakeAttachKernel()
++	attacher := newTestAttacher(t, kernel)
++	var scope []trafficScopePID
++	for pid := uint32(1); pid <= trafficMaxAttachedProcesses+1; pid++ {
++		kernel.ticks[pid] = 100
++		scope = append(scope, trafficScopePID{pid, 100})
++	}
++	if reason, err := attacher.reconcile(scope[:trafficMaxAttachedProcesses]); err != nil || reason != "" || attacher.attachedProcesses() != trafficMaxAttachedProcesses {
++		t.Fatalf("at the limit: %q %v", reason, err)
++	}
++	reason, err := attacher.reconcile(scope)
++	if err != nil || !strings.Contains(reason, "65 processes exceed the per-process limit of 64") {
++		t.Fatalf("beyond the limit: %q %v", reason, err)
++	}
++	if got := kernel.filterPIDs(); len(got) != 1 || got[-1] != 2 {
++		t.Fatalf("after fallback %v", got)
++	}
++	attacher.close()
++}
++
++// The kernel answers ESRCH for an exited main thread. If other threads run on,
++// the process is still a target and must not be left without hooks unnoticed.
++func TestTrafficPIDAttacherCoversProcessWithoutMainThread(t *testing.T) {
++	kernel := newFakeAttachKernel()
++	attacher := newTestAttacher(t, kernel)
++	kernel.ticks = map[uint32]uint64{7: 100}
++	kernel.openErr[7] = syscall.ESRCH
++	kernel.leaderless = map[uint32]bool{7: true}
++	reason, err := attacher.reconcile([]trafficScopePID{{7, 100}})
++	if err != nil || !strings.Contains(reason, "pid 7: main thread exited") || kernel.filterPIDs()[-1] != 2 {
++		t.Fatalf("reason %q, err %v, events %v", reason, err, kernel.filterPIDs())
++	}
++	attacher.close()
++}
++
++func TestTrafficOutlivesLeader(t *testing.T) {
++	root := t.TempDir()
++	if err := os.Mkdir(filepath.Join(root, "7"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	write := func(threads, ticks int) {
++		t.Helper()
++		stat := fmt.Sprintf("7 (a) b) Z 1%s %d 0 %d 0 0\n", strings.Repeat(" 0", 15), threads, ticks)
++		if err := os.WriteFile(filepath.Join(root, "7", "stat"), []byte(stat), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	slept := 0
++	check := func(then func()) bool {
++		t.Helper()
++		slept = 0
++		alive, err := trafficOutlivesLeader(root, 7, 100, func(time.Duration) {
++			if slept++; slept == 2 && then != nil {
++				then()
++			}
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		return alive
++	}
++	write(3, 100)
++	if !check(nil) || slept != trafficLeaderChecks-1 {
++		t.Fatalf("threads without a main thread not seen after %d waits", slept)
++	}
++	if check(func() { write(1, 100) }) { // the last thread exited
++		t.Fatal("exiting process counted as live")
++	}
++	write(3, 101)
++	if check(nil) {
++		t.Fatal("reused PID counted as live")
++	}
++	write(3, 100)
++	if check(func() { _ = os.RemoveAll(filepath.Join(root, "7")) }) {
++		t.Fatal("reaped process counted as live")
++	}
++}
++
++// A fallback refused for another reason keeps the per-process events, and the
 +// caller gets an error (it then clears the scope and the collector restarts).
 +func TestTrafficPIDAttacherFailedFallbackKeepsProcesses(t *testing.T) {
 +	kernel := newFakeAttachKernel()
@@ -1308,7 +1532,7 @@ index 0000000..709ef7f
 +		t.Fatal(err)
 +	}
 +	kernel.openErr[20] = syscall.EMFILE
-+	kernel.openErr[-1] = syscall.EMFILE
++	kernel.openErr[-1] = syscall.EACCES
 +	if _, err := attacher.reconcile([]trafficScopePID{{10, 100}, {20, 200}}); err == nil {
 +		t.Fatal("failed fallback not reported")
 +	}

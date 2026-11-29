@@ -206,6 +206,7 @@ func captureTLS(ctx context.Context, s *Store, p *eventRecorder, bin, lib string
 		}
 	}
 	var scope *kernelScopeFile
+	pidAttach := false
 	if probeCapability(bin, "feature:pid_scope_v1") {
 		scope, e = newKernelScopeFile(filepath.Join(s.dir, "logs"), snapshot, capturePorts)
 		if e != nil {
@@ -216,6 +217,7 @@ func captureTLS(ctx context.Context, s *Store, p *eventRecorder, bin, lib string
 		// Breakpoints only in the scope's processes instead of every process
 		// mapping the library; the probe reports when it had to fall back.
 		if probeCapability(bin, "feature:pid_attach_v1") {
+			pidAttach = true
 			args = append(args, "--traffic-pid-attach")
 		}
 	}
@@ -271,6 +273,11 @@ func captureTLS(ctx context.Context, s *Store, p *eventRecorder, bin, lib string
 				TransportDetached: cleanExit,
 				RuntimeState:      "probe exited before drain confirmation",
 			})
+		}
+		if pidAttach {
+			if err := removeProbeTraceEvents(tracefsRoots, cmd.Process.Pid); err != nil {
+				s.problem(fmt.Errorf("%s: remove leftover trace events: %w", probeKey, err))
+			}
 		}
 	}()
 
