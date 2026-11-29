@@ -104,7 +104,7 @@ func run(args []string) (runErr error) {
 	duration := fs.Duration("duration", 0, "optional capture duration")
 	fs.IntVar(&diskLimitMiB, "disk-limit-mib", diskLimitMiB, "session disk budget MiB")
 	fs.IntVar(&pcapBufferMiB, "pcap-buffer-mib", pcapBufferMiB, "kernel capture buffer MiB per libpcap interface")
-	fs.IntVar(&collectorNice, "collector-nice", 10, "collector scheduling niceness 0-19 so the website wins under contention; 0 keeps the inherited priority")
+	fs.IntVar(&collectorNice, "collector-nice", 10, "collector scheduling niceness 0-19, also applied as its cgroup CPU weight; yields only to competitors at the same scheduling level; 0 keeps the inherited priority")
 	fs.IntVar(&minFreeMiB, "min-free-mib", 0, "free space MiB to leave on the session filesystem; 0 = capture keeps 5% of it (512 MiB to 10 GiB), import 512 MiB")
 	fs.Bool("no-detect", true, "deprecated compatibility flag; collection never runs detection")
 	jsonUsage := "JSON output (default)"

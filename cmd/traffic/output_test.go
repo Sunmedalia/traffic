@@ -92,7 +92,7 @@ func TestImportCreatesOrganizedSession(t *testing.T) {
 	input := filepath.Join(root, "source.pcap")
 	dataDir := filepath.Join(root, "sessions")
 	writeImportFixture(t, input, false)
-	if err := run([]string{"import", input, "--data-dir", dataDir, "--name", "case-001"}); err != nil {
+	if err := run([]string{"import", input, "--data-dir", dataDir, "--name", "case-001", "--collector-nice", "0"}); err != nil {
 		t.Fatal(err)
 	}
 	indexes, err := filepath.Glob(filepath.Join(dataDir, "*", "*", "*", "manifest.json"))
@@ -126,7 +126,7 @@ func TestImportCreatesOrganizedSession(t *testing.T) {
 	}
 	// Explicit output stays compatible with verification and benchmark callers.
 	exact := filepath.Join(root, "exact")
-	if err = run([]string{"import", input, "--output", exact}); err != nil {
+	if err = run([]string{"import", input, "--output", exact, "--collector-nice", "0"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = os.Stat(filepath.Join(exact, "index.sqlite")); !os.IsNotExist(err) {
@@ -134,7 +134,7 @@ func TestImportCreatesOrganizedSession(t *testing.T) {
 	}
 	failed := filepath.Join(root, "failed")
 	writeImportFixture(t, input, true)
-	if err = run([]string{"import", input, "--output", failed}); err == nil {
+	if err = run([]string{"import", input, "--output", failed, "--collector-nice", "0"}); err == nil {
 		t.Fatal("broken import succeeded")
 	}
 	raw, err = os.ReadFile(filepath.Join(failed, "status.json"))

@@ -353,7 +353,7 @@ TUI 支持鼠标，操作与网页点击一致：
 | `--duration` | 0 | 到时自动停止 |
 | `--disk-limit-mib` | 2048 | 会话磁盘预算 |
 | `--pcap-buffer-mib` | 32 | 每个 libpcap 接口的内核抓包缓冲，范围 2–1024；内核拒绝时回退 libpcap 默认值并记录 `pcap/capture_buffer_fallback` 缺口。WinDivert 不使用 |
-| `--collector-nice` | 10 | 采集器及其子进程（eCapture、Java 附加辅助进程）的调度优先级，范围 0–19；CPU 或磁盘争用时让业务进程优先，CFQ/BFQ 调度器下 I/O 优先级随之降低。只降低、不提高已有优先级，0 表示沿用继承值。cgroup 限制不可用时这是采集器唯一的 CPU 让步手段。Windows 为“低于正常”优先级。结果写入 `status.json` 的 `resource_limits` |
+| `--collector-nice` | 10 | 采集器及其子进程（eCapture、Java 附加辅助进程）的调度优先级，范围 0–19；同时按对应权重设置采集器 cgroup 的 `cpu.weight`（v1 为 `cpu.shares`）。两者都只对同一调度层级的竞争者让步：nice 限于同一 CPU cgroup 或 autogroup 内，权重限于同级 cgroup。业务位于其他分支时（例如业务在 `system.slice`、采集器从 SSH 会话启动）不起作用，限制采集器 CPU 的是 `--collector-cpu-percent`。只降低、不提高已有优先级，0 表示沿用继承值和默认权重。Windows 为“低于正常”优先级。实际设置写入 `status.json` 的 `resource_limits` |
 | `--min-free-mib` | 0（自动） | 会话所在文件系统必须保留的空闲空间：采集默认保留文件系统容量的 5%（至少 512 MiB、至多 10 GiB），导入保留 512 MiB；显式值不小于 512。采集开始前先检查一次，不足时在附加探针前拒绝 |
 | `--no-detect` | 兼容参数 | 采集始终不执行检测 |
 | `--require-tls` | 关 | 所选目标未通过 HTTPS 预检时拒绝开始 |
@@ -471,7 +471,7 @@ TUI、Web、JSON 查询及导出读取同一代分析结果；Web 和 TUI 每次
 | 会话磁盘预算 | 2 GiB，达到后停止采集 |
 | 低磁盘保护 | 采集保留文件系统容量的 5%（512 MiB–10 GiB），导入保留 512 MiB；不足时停止 |
 | 索引保留期 | 24 小时 |
-| 进程资源 | Linux cgroup v1/v2 / Windows Job Object，256 MiB、单核 50%；nice 10（Windows 低于正常） |
+| 进程资源 | Linux cgroup v1/v2 / Windows Job Object，256 MiB、单核 50%；nice 10 及对应的 cgroup CPU 权重（Windows 低于正常） |
 
 证据 ZIP 含请求、响应和 SHA-256 清单。有完整传输端点的请求还包含按双端 TCP 地址、端口及请求前后各 60 秒筛选的 PCAP。通过 PCAP 还原的响应晚于默认窗口时，窗口延长至已观测的响应时间。`evidence.json` 记录筛选窗口的起止时间。窗口可能包含同连接上的其他请求或重用同一对端点的流量。最后一段 PCAP 或缺口日志存在残缺记录时，ZIP 保留完整记录并在 `evidence.json` 中列出受影响的源文件。HTTPS 明文来自进程探针，PCAP 保留原始报文字节。明文事件、Cookie 和认证信息可能出现在会话里，分享前先检查。
 

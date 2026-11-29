@@ -60,10 +60,12 @@ var stopTimeout = 30 * time.Second
 
 var networkNamespacePID int
 
-// collectorNice lowers the collector's scheduling priority (and, on Linux
-// schedulers that derive it from nice, its I/O priority) so the website wins
-// when CPU or disk is contended. It matters most where the cgroup limits are
-// unavailable and nothing else caps the collector. 0 keeps the inherited value.
+// collectorNice lowers the collector's scheduling priority, and on Linux the
+// CPU weight of the cgroup it runs in. Both only order the collector against
+// competitors at the same level: nice within one CPU group or autogroup, the
+// weight among sibling groups. A website in another branch of the hierarchy
+// (usually system.slice) is protected by the CPU quota instead. 0 keeps the
+// inherited priority and the default weight.
 var collectorNice = 10
 
 const maxCollectorNice = 19

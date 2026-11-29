@@ -16,8 +16,8 @@ import (
 // value of the thread that creates them; a second pass covers threads started
 // during the first. A thread already nicer than requested (the operator ran
 // `nice -n 15 traffic ...`) is left alone: this only ever lowers priority.
-// Without an explicit I/O priority the CFQ and BFQ schedulers derive one from
-// nice, so the collector's own writeback also yields to the website.
+// Nice orders threads only within one CPU cgroup or autogroup; lowerGroupWeight
+// covers the collector's own group.
 func lowerCollectorPriority(nice int) error {
 	if nice == 0 {
 		return nil

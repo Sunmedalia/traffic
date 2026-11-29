@@ -131,7 +131,7 @@ python3 scripts/impact.py \
 - **预加载库：惰性进程 fork 不再触碰事件队列**。系统级 `/etc/ld.so.preload` 让主机上每个进程都载入该库。原 fork 子进程处理函数无条件重置 128 个队列槽位（每个约 19 KiB，分属不同页），与是否为采集目标无关：每个子进程多出约 130 次缺页和约 512 KiB 私有内存，例如每个连接 fork 一个后端的数据库。现在尚未选定 socket 的进程只释放 fork 锁并复位 `wait_mutex`/`stopping`；已选定 socket 的目标进程路径不变。本机（Debian 13 x86_64，4 KiB 页）微测：惰性进程每次 fork 的子进程缺页由 153 次降至 21 次。
 - **监听端口改用 sock_diag**。TLS 模式每 2 秒刷新目标，原先每个网络命名空间读取 `/proc/net/tcp` 和 `tcp6`：内核要格式化命名空间内全部连接（含 TIME_WAIT），并逐桶持锁、关闭下半部，繁忙站点上与业务收包竞争。现在经 `NETLINK_SOCK_DIAG` 只请求 LISTEN 套接字，内核只遍历监听哈希表；其他命名空间仅在锁定线程内创建 socket。内核侧拒绝（如缺少 `inet_diag`/`tcp_diag`）后，本次采集不再尝试，避免每次刷新都触发 modprobe；进程退出等单进程错误不影响后续使用。失败时回退 `/proc` 表。首次使用可能让内核自动加载 `inet_diag`/`tcp_diag` 模块（与 `ss` 相同）。
 - **`--no-tls` 目标列表改为每 10 秒刷新**。原先每秒完整扫描一次 `/proc`（各候选进程的 maps、fd 和套接字表），而无探针时该列表只用于展示。manifest 复用启动时的扫描结果，不再重复扫描。
-- **采集器降低调度优先级**（`--collector-nice`，默认 10）。Linux 的 nice 按线程生效，因此逐线程设置两轮；eCapture 等子进程继承。只降低、不提高已有优先级。cgroup 限制不可用（`resource_limits` 以 `unavailable` 开头）时，这是采集器唯一的 CPU 让步手段；cgroup 生效时采集器与业务通常不在同一 CPU 竞争层级，nice 主要作用于采集器自身线程与子进程之间。
+- **采集器降低调度优先级**（`--collector-nice`，默认 10）。Linux 的 nice 按线程生效，因此逐线程设置两轮；eCapture 等子进程继承。只降低、不提高已有优先级。nice 只在同一 CPU cgroup（或 autogroup）内起作用，而采集器位于自己的 cgroup，因此同时按对应权重设置该组的 `cpu.weight`/`cpu.shares`。权重只在同级 cgroup 之间起作用：业务在其他分支（如 `system.slice`）时，采集器的 CPU 上限仍由 `--collector-cpu-percent` 决定。开发机（Debian 13，内核 6.12，cgroup v2）单核争用 4 秒的 CPU 时间：同一 cgroup 内 nice 0 对 10 为 3.62 / 0.46 秒，不同 cgroup 为 2.01 / 2.01 秒，同级 cgroup 的 `CPUWeight` 100 对 10 为 3.64 / 0.44 秒。该样本只说明调度机制，不是业务侧收益。
 - **磁盘保留随文件系统容量调整**（`--min-free-mib`）。原先剩余 512 MiB 才停止，系统盘上的数据库或日志可能只剩 512 MiB。现在采集默认保留文件系统容量的 5%（至少 512 MiB、至多 10 GiB），开始采集前先检查一次，不足时在附加任何探针之前拒绝；导入保持 512 MiB。
 
 ## 尚未完成的计划项
