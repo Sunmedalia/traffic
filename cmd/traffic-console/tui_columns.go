@@ -77,7 +77,31 @@ func (m tuiModel) listColumns(width int) ([]tuiListColumn, bool) {
 			cols[i].width = w
 		}
 	}
+	fitColumns(cols, auto, width)
 	return cols, today
+}
+
+// fitColumns narrows dragged columns, the widest first, while the list is too
+// narrow to leave the URL its room, for example beside an open detail. Dragged
+// widths are kept and return with the room. No column goes below its automatic
+// width, so the result is never worse than the automatic layout.
+func fitColumns(cols []tuiListColumn, auto [tuiColCount]int, width int) {
+	used := 0
+	for _, c := range cols {
+		used += c.width
+	}
+	for ; used > width-tuiColURLMin; used-- {
+		widest := -1
+		for i, c := range cols {
+			if c.width > auto[c.id] && (widest < 0 || c.width > cols[widest].width) {
+				widest = i
+			}
+		}
+		if widest < 0 {
+			return
+		}
+		cols[widest].width--
+	}
 }
 
 // columnHeader draws a column title with its draggable boundary in the last cell.
@@ -112,6 +136,7 @@ func (m *tuiModel) startColumnDrag(col, x int, double bool) {
 }
 
 // dragColumn follows the pointer with the held boundary, leaving the URL room.
+// Where the list already has none, the column still keeps its width.
 func (m *tuiModel) dragColumn(x int) {
 	d := m.colDrag
 	if d == nil {
@@ -125,9 +150,18 @@ func (m *tuiModel) dragColumn(x int) {
 			others += c.width
 		}
 	}
-	limit := max(tuiColMin, width-others-tuiColURLMin)
+	limit := max(tuiColMin, d.width, width-others-tuiColURLMin)
 	next := max(tuiColMin, min(limit, d.width+x-d.x))
 	if next != d.width || d.moved {
+		if !d.moved {
+			// Start from the layout on screen, so narrowing this column does
+			// not let another one grow back under the pointer.
+			for _, c := range cols {
+				if m.colWidths[c.id] > 0 {
+					m.colWidths[c.id] = c.width
+				}
+			}
+		}
 		d.moved = true
 		m.colWidths[d.col] = next
 	}
