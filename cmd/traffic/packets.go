@@ -19,20 +19,21 @@ import (
 )
 
 type packetRing struct {
-	dir, iface string
-	file       *evidenceFile
-	buffer     *bufio.Writer
-	writer     *pcapgo.Writer
-	size       int64
-	index      int
-	link       uint32
-	snaplen    uint32
+	dir, iface    string
+	file          evidenceSink
+	buffer        *bufio.Writer
+	writer        *pcapgo.Writer
+	segmentCloses chan<- evidenceSink
+	size          int64
+	index         int
+	link          uint32
+	snaplen       uint32
 }
 
 func (r *packetRing) write(ci gopacket.CaptureInfo, b []byte) error {
 	if r.file == nil || r.size+int64(len(b))+16 > 64<<20 {
 		if r.file != nil {
-			if err := r.close(); err != nil {
+			if err := r.closeSegment(); err != nil {
 				return err
 			}
 		}
@@ -43,8 +44,12 @@ func (r *packetRing) write(ci gopacket.CaptureInfo, b []byte) error {
 			return e
 		}
 		r.file = newEvidenceFile(f)
-		r.buffer = bufio.NewWriterSize(r.file, 256<<10)
-		r.writer = pcapgo.NewWriterNanos(r.buffer)
+		if r.buffer == nil {
+			r.buffer = bufio.NewWriterSize(r.file, 256<<10)
+			r.writer = pcapgo.NewWriterNanos(r.buffer)
+		} else {
+			r.buffer.Reset(r.file)
+		}
 		if e = packetio.WriteHeader(r.buffer, r.snaplen, r.link); e != nil {
 			return e
 		}
@@ -56,29 +61,40 @@ func (r *packetRing) write(ci gopacket.CaptureInfo, b []byte) error {
 }
 
 func (r *packetRing) close() error {
+	err := r.closeSegment()
+	r.buffer, r.writer = nil, nil
+	return err
+}
+
+func (r *packetRing) closeSegment() error {
 	if r.file == nil {
 		return nil
 	}
 	err := r.buffer.Flush()
-	err = errors.Join(err, r.file.Sync(), r.file.Close())
-	r.file, r.buffer, r.writer = nil, nil, nil
-	return err
+	file := r.file
+	r.file = nil
+	if r.segmentCloses != nil {
+		r.segmentCloses <- file
+		return err
+	}
+	return errors.Join(err, syncAndCloseSegment(file))
+}
+
+func syncAndCloseSegment(file evidenceSink) error {
+	return errors.Join(file.Sync(), file.Close())
 }
 
 const packetWriteQueueBytes = 16 << 20
-const packetWriteQueueItems = 8192
+const packetWriteQueueItems = 32768
 
 type packetWriteItem struct {
 	ci   gopacket.CaptureInfo
 	data []byte
 }
 
-// packetWriter moves PCAP encoding, buffered writes, periodic flushes and the
-// rotation fsync off the capture loop. Previously a slow disk or the Sync at
-// each 64 MiB rotation stalled ReadPacketData, so the kernel ring dropped
-// packets without attribution. Live capture now sheds into an explicit
-// pcap/write_queue_overflow gap once the bounded queue is full. Offline import
-// uses syncPacketSink instead because it can wait without losing input.
+// packetWriter moves PCAP encoding, buffered writes and periodic flushes off
+// the capture loop. A separate worker makes retired segments durable. Live
+// capture reports pcap/write_queue_overflow when the packet queue fills.
 type packetWriter struct {
 	store    *Store
 	iface    string
@@ -87,6 +103,7 @@ type packetWriter struct {
 	done     chan struct{}
 	pending  atomic.Int64
 	dropped  atomic.Uint64
+	failed   atomic.Bool
 	reported uint64
 	mu       sync.Mutex
 	err      error
@@ -136,6 +153,9 @@ func newPacketWriter(s *Store, iface string, ring *packetRing) *packetWriter {
 }
 
 func (w *packetWriter) failure() error {
+	if !w.failed.Load() {
+		return nil
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.err
@@ -172,44 +192,61 @@ func (w *packetWriter) reportDrops() {
 	}
 }
 
+func (w *packetWriter) recordFailure(err error) {
+	if err == nil {
+		return
+	}
+	w.mu.Lock()
+	w.err = errors.Join(w.err, err)
+	w.failed.Store(true)
+	w.mu.Unlock()
+}
+
 func (w *packetWriter) run() {
 	defer close(w.done)
+	// Keep one retired file queued while another is being synced. A sustained
+	// disk stall applies backpressure instead of accumulating open segments.
+	segments := make(chan evidenceSink, 1)
+	segmentsDone := make(chan struct{})
+	w.ring.segmentCloses = segments
+	go func() {
+		defer close(segmentsDone)
+		for file := range segments {
+			w.recordFailure(syncAndCloseSegment(file))
+		}
+	}()
+	defer func() {
+		w.reportDrops()
+		w.recordFailure(w.ring.close())
+		w.ring.segmentCloses = nil
+		close(segments)
+		<-segmentsDone
+	}()
+
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	fail := func(err error) {
-		w.mu.Lock()
-		if w.err == nil {
-			w.err = err
-		}
-		w.mu.Unlock()
-	}
 	for {
+		var err error
 		select {
 		case item, ok := <-w.queue:
 			if !ok {
-				w.reportDrops()
-				if err := w.ring.close(); err != nil {
-					fail(err)
-				}
 				return
 			}
 			w.pending.Add(-int64(len(item.data)))
-			if err := w.ring.write(item.ci, item.data); err != nil {
-				fail(err)
-				// Keep draining so the capture loop never blocks on a dead writer.
-				for item := range w.queue {
-					w.pending.Add(-int64(len(item.data)))
-				}
-				_ = w.ring.close()
-				return
-			}
+			err = w.ring.write(item.ci, item.data)
 		case <-ticker.C:
 			w.reportDrops()
-			if w.ring.buffer != nil {
-				if err := w.ring.buffer.Flush(); err != nil {
-					fail(err)
-				}
+			if w.ring.file != nil {
+				err = w.ring.buffer.Flush()
 			}
+		}
+		if err != nil {
+			w.recordFailure(err)
+			// Keep draining so the capture loop never blocks on a dead writer.
+			for item := range w.queue {
+				w.pending.Add(-int64(len(item.data)))
+			}
+			return
 		}
 	}
 }
@@ -224,6 +261,42 @@ func (w *packetWriter) close() error {
 	w.mu.Unlock()
 	<-w.done
 	return w.failure()
+}
+
+const packetStatsBatchSize = 128
+
+type packetCaptureProgress struct {
+	count, truncated, driverOverflow uint64
+	first, last                      int64
+}
+
+func (p *packetCaptureProgress) addCaptured(stamp time.Time) {
+	if stamp.IsZero() {
+		stamp = time.Now()
+	}
+	ns := stamp.UnixNano()
+	if p.count == 0 {
+		p.first, p.last = ns, ns
+	} else {
+		p.first, p.last = min(p.first, ns), max(p.last, ns)
+	}
+	p.count++
+}
+
+func (p *packetCaptureProgress) publish(s *Store) {
+	s.notePacketBatch(p.count, p.first, p.last)
+	p.count = 0
+}
+
+func (p *packetCaptureProgress) reportGaps(s *Store, iface string) {
+	if p.truncated != 0 {
+		s.gap("pcap", iface, "snapshot_truncated", "packets", p.truncated)
+		p.truncated = 0
+	}
+	if p.driverOverflow != 0 {
+		s.gap("pcap", iface, "driver_buffer_overflow", "packets", p.driverOverflow)
+		p.driverOverflow = 0
+	}
 }
 
 func capturePackets(ctx context.Context, s *Store, p *eventRecorder, iface, filter, input string) error {
@@ -287,18 +360,53 @@ func capturePackets(ctx context.Context, s *Store, p *eventRecorder, iface, filt
 			s.fail(fmt.Errorf("close packet evidence: %w", err))
 		}
 	}()
-	last := time.Now()
-	if input != "" {
-		if err := checkDisk(s); err != nil {
-			return err
-		}
-	} else {
-		s.notePacketPoll(time.Now().UTC())
+	live := input == ""
+	poll, _ := h.(pollTimestamper)
+	if live {
+		s.notePacketPoll(time.Now())
+	} else if err := checkDisk(s); err != nil {
+		return err
 	}
+	var progress packetCaptureProgress
+	batch := 0
+	publish := func() {
+		progress.publish(s)
+		if live {
+			if poll != nil {
+				s.notePacketPoll(poll.LastPollTime())
+			} else if batch > 0 {
+				s.notePacketPoll(time.Now())
+			}
+		}
+		batch = 0
+	}
+	defer func() {
+		publish()
+		progress.reportGaps(s, iface)
+	}()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	var importedBytes int64
 	_, drainsOnCancel := h.(interface{ drainsOnCancel() })
 	var drainDeadline time.Time
 	for {
+		select {
+		case <-ticker.C:
+			publish()
+			progress.reportGaps(s, iface)
+			if live {
+				reportTimestampFallbacks()
+				if st, err := h.Stats(); err == nil {
+					s.recordPacketDrops(iface, uint64(st.PacketsDropped+st.PacketsIfDropped))
+				}
+			} else if importedBytes > 0 {
+				if err := checkDisk(s); err != nil {
+					return err
+				}
+				importedBytes = 0
+			}
+		default:
+		}
 		if ctx.Err() != nil {
 			if !drainsOnCancel {
 				return nil
@@ -311,14 +419,9 @@ func capturePackets(ctx context.Context, s *Store, p *eventRecorder, iface, filt
 			}
 		}
 		data, ci, e := h.ReadPacketData()
-		if input == "" {
-			if pt, ok := h.(pollTimestamper); ok {
-				s.notePacketPoll(pt.LastPollTime())
-			} else {
-				s.notePacketPoll(time.Now().UTC())
-			}
-		}
+		batch++
 		if e == pcap.NextErrorTimeoutExpired {
+			publish()
 			if err := writer.failure(); err != nil {
 				return err
 			}
@@ -331,37 +434,32 @@ func capturePackets(ctx context.Context, s *Store, p *eventRecorder, iface, filt
 			return e
 		}
 		if len(data) == 0 && ci.CaptureLength == 0 && ci.Length > 0 {
-			s.gap("pcap", iface, "driver_buffer_overflow", "packets", 1)
-			continue
-		}
-		accepted, writeErr := writer.write(ci, data)
-		if writeErr != nil {
-			return writeErr
-		}
-		if input != "" {
-			// checkDisk walks the session directory; checking every 1 MiB
-			// made large imports quadratic in the number of segments.
-			importedBytes += int64(len(data)) + 16
-			if importedBytes >= 16<<20 || time.Since(last) > time.Second {
-				if e = checkDisk(s); e != nil {
-					return e
+			progress.driverOverflow++
+		} else {
+			accepted, writeErr := writer.write(ci, data)
+			if writeErr != nil {
+				return writeErr
+			}
+			if accepted {
+				progress.addCaptured(ci.Timestamp)
+			}
+			if ci.CaptureLength < ci.Length {
+				progress.truncated++
+			}
+			if !live {
+				// checkDisk walks the session directory; large imports
+				// check at most once per 16 MiB or periodic tick.
+				importedBytes += int64(len(data)) + 16
+				if importedBytes >= 16<<20 {
+					if err := checkDisk(s); err != nil {
+						return err
+					}
+					importedBytes = 0
 				}
-				importedBytes = 0
-				last = time.Now()
 			}
 		}
-		if accepted {
-			s.notePacketCaptured(ci.Timestamp)
-		}
-		if ci.CaptureLength < ci.Length {
-			s.gap("pcap", iface, "snapshot_truncated", "packets", 1)
-		}
-		if input == "" && time.Since(last) > time.Second {
-			reportTimestampFallbacks()
-			if st, e := h.Stats(); e == nil {
-				s.recordPacketDrops(iface, uint64(st.PacketsDropped+st.PacketsIfDropped))
-			}
-			last = time.Now()
+		if batch >= packetStatsBatchSize {
+			publish()
 		}
 	}
 }

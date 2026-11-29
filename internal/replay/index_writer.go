@@ -9,6 +9,45 @@ import (
 	"time"
 )
 
+// Version is the reconstruction engine version. Bump it whenever replay
+// output changes for the same evidence and limits: an analysis may reuse the
+// requests of an earlier generation only when it was built by this version.
+const Version = 1
+
+// RequestsTable is the reconstruction layout. data holds the transaction
+// metadata as JSON without the request and response members; the bodies are
+// raw BLOBs, so neither building nor analysis base64-encodes them.
+const RequestsTable = `CREATE TABLE requests(id TEXT PRIMARY KEY,time TEXT,client TEXT,alert INTEGER,data BLOB,request_raw BLOB,response_raw BLOB)`
+
+// RequestsIndex is created once every request is written; (time,id) is the
+// order analysis reads records in.
+const RequestsIndex = `CREATE INDEX requests_time ON requests(time,id)`
+
+// ReconstructionTable stores the build statistics and gaps of the requests.
+const ReconstructionTable = `CREATE TABLE reconstruction(id INTEGER PRIMARY KEY, stats BLOB, gaps BLOB)`
+
+// encodeMetadata returns t's stored metadata JSON, which omits the bodies.
+func encodeMetadata(t Transaction) ([]byte, error) {
+	t.Alerts = nil
+	t.Request, t.Response = nil, nil
+	return json.Marshal(t)
+}
+
+// decodeStored rebuilds a transaction from its metadata and raw bodies.
+func decodeStored(data, request, response []byte) (Transaction, error) {
+	var t Transaction
+	if err := json.Unmarshal(data, &t); err != nil {
+		return t, err
+	}
+	if len(request) > 0 {
+		t.Request = request
+	}
+	if len(response) > 0 {
+		t.Response = response
+	}
+	return t, nil
+}
+
 type indexExecutor interface {
 	Exec(string, ...any) (sql.Result, error)
 	QueryRow(string, ...any) *sql.Row
@@ -25,24 +64,23 @@ func (s *Store) indexExecutorLocked() (indexExecutor, error) {
 		if err != nil {
 			return nil, err
 		}
-		read, err := tx.Prepare("SELECT data FROM requests WHERE id=?")
+		read, err := tx.Prepare(indexRead)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
 		}
-		write, err := tx.Prepare("INSERT OR REPLACE INTO requests VALUES(?,?,?,?,?)")
+		insert, err := tx.Prepare(indexInsert)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
 		}
-		exists, err := tx.Prepare("SELECT EXISTS(SELECT 1 FROM requests WHERE id=?)")
+		update, err := tx.Prepare(indexUpdate)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
 		}
-		s.indexExists = exists
 		s.indexTx = tx
-		s.indexRead, s.indexWrite = read, write
+		s.indexRead, s.indexInsert, s.indexUpdate = read, insert, update
 	}
 	return s.indexTx, nil
 }
@@ -53,43 +91,59 @@ func (s *Store) indexReadRowLocked(reader indexExecutor, id string) *sql.Row {
 	if s.indexRead != nil {
 		return s.indexRead.QueryRow(id)
 	}
-	return reader.QueryRow("SELECT data FROM requests WHERE id=?", id)
+	return reader.QueryRow(indexRead, id)
 }
 
+// A record is normally written once: HTTP/1.1 requests wait in memory for
+// their response. The insert reports whether the ID is new, which replaces a
+// SELECT EXISTS per write; only a rewrite of a stored ID (a spilled request,
+// an IIS or HTTP/2 stream saved again) runs the update as well.
+const (
+	indexRead   = "SELECT data,request_raw,response_raw FROM requests WHERE id=?"
+	indexInsert = "INSERT OR IGNORE INTO requests VALUES(?,?,?,?,?,?,?)"
+	indexUpdate = "UPDATE requests SET time=?,client=?,alert=?,data=?,request_raw=?,response_raw=? WHERE id=?"
+)
+
 func (s *Store) persist(t Transaction) ([]Alert, error) {
+	// Encoding needs no index state; keep it outside the writer lock.
+	data, err := encodeMetadata(t)
+	if err != nil {
+		return nil, err
+	}
+	stamp := t.Time.UTC().Format(indexTimeFormat)
 	s.indexMu.Lock()
 	defer s.indexMu.Unlock()
 	writer, err := s.indexExecutorLocked()
 	if err != nil {
 		return nil, err
 	}
-	var exists bool
-	if s.indexExists != nil {
-		err = s.indexExists.QueryRow(t.ID).Scan(&exists)
+	var result sql.Result
+	if s.indexInsert != nil {
+		result, err = s.indexInsert.Exec(t.ID, stamp, t.Client, 0, data, t.Request, t.Response)
 	} else {
-		err = writer.QueryRow("SELECT EXISTS(SELECT 1 FROM requests WHERE id=?)", t.ID).Scan(&exists)
+		result, err = writer.Exec(indexInsert, t.ID, stamp, t.Client, 0, data, t.Request, t.Response)
 	}
 	if err != nil {
 		return nil, err
 	}
-	fresh := !exists
-	t.Alerts = nil
-	data, err := json.Marshal(t)
+	inserted, err := result.RowsAffected()
 	if err != nil {
 		return nil, err
 	}
-	args := []any{t.ID, t.Time.UTC().Format(indexTimeFormat), t.Client, len(t.Alerts), data}
-	if s.indexWrite != nil {
-		_, err = s.indexWrite.Exec(args...)
-	} else {
-		_, err = writer.Exec("INSERT OR REPLACE INTO requests VALUES(?,?,?,?,?)", args...)
-	}
-	if err != nil {
-		return nil, err
+	fresh := inserted == 1
+	if !fresh {
+		if s.indexUpdate != nil {
+			_, err = s.indexUpdate.Exec(stamp, t.Client, 0, data, t.Request, t.Response, t.ID)
+		} else {
+			_, err = writer.Exec(indexUpdate, stamp, t.Client, 0, data, t.Request, t.Response, t.ID)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	if s.indexBatching {
 		s.indexOps++
-		s.indexBytes += len(data)
+		s.indexBytes += len(data) + len(t.Request) + len(t.Response)
 		s.mu.Lock()
 		s.stats.IndexPendingWrites = uint64(s.indexOps)
 		s.mu.Unlock()
@@ -116,7 +170,7 @@ func (s *Store) flushIndexLocked() error {
 	}
 	tx, ops := s.indexTx, s.indexOps
 	s.indexTx = nil
-	s.indexRead, s.indexWrite, s.indexExists = nil, nil, nil
+	s.indexRead, s.indexInsert, s.indexUpdate = nil, nil, nil
 	s.indexOps = 0
 	s.indexBytes = 0
 	err := tx.Commit()

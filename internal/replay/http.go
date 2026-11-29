@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -108,7 +109,7 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				request = p.responseRequest(key)
 			}
 			headerLength := bufferedHeaderLength(br)
-			recorder.begin(br, headerLength+responseLimit+rawFramingSlack)
+			recorder.begin(br, headerLength+p.s.responseLimit()+rawFramingSlack)
 			resp, e := http.ReadResponse(br, request)
 			if e != nil {
 				p.s.gap("http1", key, "response_parse_failure", "directions", 1)
@@ -125,7 +126,7 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				delete(p.requestMethods, key)
 			}
 			p.mu.Unlock()
-			body, e := io.ReadAll(io.LimitReader(resp.Body, int64(responseLimit)+1))
+			body, e := io.ReadAll(io.LimitReader(resp.Body, int64(p.s.responseLimit())+1))
 			if closeErr := resp.Body.Close(); e == nil {
 				e = closeErr
 			}
@@ -133,11 +134,11 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 			if packetStream != nil {
 				observed = packetStream.latest
 			}
-			if state, ok := r.(interface{ FramingComplete() bool }); ok && state.FramingComplete() && len(body) > responseLimit {
+			if state, ok := r.(interface{ FramingComplete() bool }); ok && state.FramingComplete() && len(body) > p.s.responseLimit() {
 				e = nil
 			}
-			truncated := len(body) > responseLimit
-			raw := savedMessage(recorder, br, headerLength, responseLimit, len(resp.TransferEncoding) > 0, &truncated)
+			truncated := len(body) > p.s.responseLimit()
+			raw := savedMessage(recorder, br, headerLength, p.s.responseLimit(), len(resp.TransferEncoding) > 0, &truncated)
 			p.mu.Lock()
 			if p.http1PairingLossLocked(key) != "" {
 				p.mu.Unlock()
@@ -152,15 +153,22 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				incomplete = incomplete || state.Incomplete()
 			}
 			if len(queue) > 0 {
+				// Popping the FIFO entry makes this goroutine the only owner of
+				// the request, so restoring and saving it need not hold p.mu.
 				t := queue[0]
-				if err := p.s.restorePending(&t); err != nil {
-					t.Incomplete = true
-					p.s.problem(err)
-				}
 				if len(queue) == 1 {
 					delete(p.pending, key)
 				} else {
 					p.pending[key] = queue[1:]
+				}
+				parked, inMemory := p.s.requests.take(t.ID)
+				p.mu.Unlock()
+				if inMemory {
+					t = parked
+				} else if err := p.s.restore(&t); err != nil {
+					// The cache spilled this request; SQLite must hold it.
+					t.Incomplete = true
+					p.s.problem(err)
 				}
 				t.Response = raw
 				t.ResponseTime = observed
@@ -170,19 +178,18 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				if err := p.s.save(t); err != nil {
 					p.s.fail(err)
 				}
+				continue
 			}
-			if len(queue) == 0 {
-				rs := p.responses[key]
-				if len(rs) < http1PipelineLimit && p.responseCount < http1ConnectionLimit && p.responseBytes+int64(len(raw)) <= 8<<20 {
-					p.responseBytes += int64(len(raw))
-					p.responseCount++
-					p.responses[key] = append(rs, responseData{raw: raw, observed: observed, status: resp.StatusCode, truncated: truncated, incomplete: e != nil || incomplete})
-				} else {
-					p.loseHTTP1PairingLocked(key, "response_queue_limit")
-					p.s.mu.Lock()
-					p.s.stats.QueueDropped++
-					p.s.mu.Unlock()
-				}
+			rs := p.responses[key]
+			if len(rs) < http1PipelineLimit && p.responseCount < http1ConnectionLimit && p.responseBytes+int64(len(raw)) <= 8<<20 {
+				p.responseBytes += int64(len(raw))
+				p.responseCount++
+				p.responses[key] = append(rs, responseData{raw: raw, observed: observed, status: resp.StatusCode, truncated: truncated, incomplete: e != nil || incomplete})
+			} else {
+				p.loseHTTP1PairingLocked(key, "response_queue_limit")
+				p.s.mu.Lock()
+				p.s.stats.QueueDropped++
+				p.s.mu.Unlock()
 			}
 			p.mu.Unlock()
 		} else {
@@ -193,7 +200,7 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				}
 			}
 			headerLength := bufferedHeaderLength(br)
-			recorder.begin(br, headerLength+requestLimit+rawFramingSlack)
+			recorder.begin(br, headerLength+p.s.requestLimit()+rawFramingSlack)
 			req, parseReasons, e := session.ReadRequest(br)
 			if e != nil {
 				p.s.gap("http1", key, "request_parse_failure", "directions", 1)
@@ -220,15 +227,15 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				}
 			}
 			p.mu.Unlock()
-			body, e := io.ReadAll(io.LimitReader(req.Body, int64(requestLimit)+1))
+			body, e := io.ReadAll(io.LimitReader(req.Body, int64(p.s.requestLimit())+1))
 			if closeErr := req.Body.Close(); e == nil {
 				e = closeErr
 			}
-			if state, ok := r.(interface{ FramingComplete() bool }); ok && state.FramingComplete() && len(body) > requestLimit {
+			if state, ok := r.(interface{ FramingComplete() bool }); ok && state.FramingComplete() && len(body) > p.s.requestLimit() {
 				e = nil
 			}
-			truncated := len(body) > requestLimit
-			raw := savedMessage(recorder, br, headerLength, requestLimit, req.ContentLength < 0, &truncated)
+			truncated := len(body) > p.s.requestLimit()
+			raw := savedMessage(recorder, br, headerLength, p.s.requestLimit(), req.ContentLength < 0, &truncated)
 			if state, ok := r.(interface{ Incomplete() bool }); ok {
 				incomplete = incomplete || state.Incomplete()
 			}
@@ -245,14 +252,20 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 			if endpoint, ok := r.(interface{ LocalEndpoint() string }); ok {
 				t.LocalEndpoint = endpoint.LocalEndpoint()
 			}
+			// Normalize the copy a parked request keeps before taking p.mu, as
+			// a write at this point would have. Exactly one of t and parked is
+			// used; clipping keeps prepare's appends out of t's reasons.
+			parked := t
+			parked.IntegrityReasons = slices.Clip(parked.IntegrityReasons)
+			p.s.prepare(&parked)
 			p.mu.Lock()
 			if state, ok := r.(interface{ Aborted() bool }); ok && state.Aborted() {
+				p.mu.Unlock()
 				t.Incomplete = true
 				t.IntegrityReasons = append(t.IntegrityReasons, "tcp_stream_gap")
 				if err := p.s.save(t); err != nil {
 					p.s.fail(err)
 				}
-				p.mu.Unlock()
 				return
 			}
 			q, rs := p.pending[key], p.responses[key]
@@ -282,12 +295,19 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				t.Truncated = t.Truncated || rd.truncated
 				t.Incomplete = t.Incomplete || rd.incomplete
 			} else {
+				// Park the request before p.mu is released: a response that
+				// pops this FIFO entry must find it parked or already spilled.
 				p.pending[key] = append(q, Transaction{ID: t.ID, Time: t.Time, Method: t.Method, Source: t.Source, Client: t.Client, Connection: t.Connection, PID: t.PID, Host: t.Host})
+				if err := p.s.parkPending(parked); err != nil {
+					p.s.fail(err)
+				}
+				p.mu.Unlock()
+				continue
 			}
+			p.mu.Unlock()
 			if err := p.s.save(t); err != nil {
 				p.s.fail(err)
 			}
-			p.mu.Unlock()
 		}
 	}
 }

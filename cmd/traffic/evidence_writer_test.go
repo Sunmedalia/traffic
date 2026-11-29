@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -72,8 +73,97 @@ func TestEvidenceWriterCopiesInputAndFlushesAtStop(t *testing.T) {
 	if err != nil || !bytes.Equal(saved, expected) {
 		t.Fatal("queued evidence alias or missing tail", string(saved), err)
 	}
-	if s.stats.RawEvidencePendingBytes != 0 || s.stats.RawEvidenceWriters != 0 {
+	if s.rawEvidencePendingBytes() != 0 || s.stats.RawEvidenceWriters != 0 {
 		t.Fatal(s.stats)
+	}
+}
+
+func TestEvidenceWriterQueuesOwnedBuffersInOrder(t *testing.T) {
+	for _, policy := range []evidenceBackpressurePolicy{evidenceBackpressureStrict, evidenceBackpressureDrop} {
+		t.Run(string(policy), func(t *testing.T) {
+			w := &evidenceWriter{
+				store: &Store{}, policy: policy, queue: make(chan evidenceItem, 4),
+				dataBudget: 64, controlBudget: 64, dataSlots: 4, controlSlots: 4,
+				globalDataBudget: 64, globalControlReserve: 64,
+			}
+			source, data := []byte("source"), []byte("data")
+			loss, recovery := []byte("loss"), []byte("recovery")
+			if err := w.writeOwnedControl(source); err != nil {
+				t.Fatal(err)
+			}
+			if accepted, err := w.writeOwnedData(data); err != nil || !accepted {
+				t.Fatalf("data accepted=%v, err=%v", accepted, err)
+			}
+			if accepted, err := w.writeOwnedRecoveryAndData(loss, recovery); err != nil || !accepted {
+				t.Fatalf("recovery accepted=%v, err=%v", accepted, err)
+			}
+			if len(w.queue) != 4 {
+				t.Fatalf("queued %d records, want 4", len(w.queue))
+			}
+			for i, expected := range []evidenceItem{{source, true}, {data, false}, {loss, true}, {recovery, false}} {
+				item := <-w.queue
+				if len(item.data) != len(expected.data) || &item.data[0] != &expected.data[0] || item.control != expected.control {
+					t.Fatalf("record %d was copied or enqueued out of order: %+v", i, item)
+				}
+			}
+		})
+	}
+}
+
+func TestEvidenceWriterClampsGlobalPendingSubtractions(t *testing.T) {
+	s := &Store{}
+	s.rawEvidencePending.Store(uint64(packEvidencePending(0, 4)))
+	w := &evidenceWriter{
+		store: s, policy: evidenceBackpressureDrop, queue: make(chan evidenceItem, 2),
+		dataBudget: 16, controlBudget: 16, dataSlots: 2, controlSlots: 2,
+		globalDataBudget: 16, globalControlReserve: 16,
+		controlPending: 8, controlQueued: 1,
+	}
+	if accepted, err := w.writeOwnedData([]byte("data")); err != nil || !accepted {
+		t.Fatalf("control bytes consumed the data budget: accepted=%v, err=%v", accepted, err)
+	}
+	w.release(4, 8, 1, 1)
+	if evidencePending(s.rawEvidencePending.Load()).control() != 0 || s.rawEvidencePendingBytes() != 0 {
+		t.Fatalf("global pending bytes underflowed: control=%d total=%d", evidencePending(s.rawEvidencePending.Load()).control(), s.rawEvidencePendingBytes())
+	}
+}
+
+func TestEvidenceWriterReservesConcurrentRecoveryPairsWithinGlobalBudgets(t *testing.T) {
+	const writers, budget = 32, 16
+	s := &Store{dir: t.TempDir()}
+	start := make(chan struct{})
+	results := make(chan *evidenceWriter, writers)
+	var wg sync.WaitGroup
+	for range writers {
+		w := &evidenceWriter{
+			store: s, policy: evidenceBackpressureDrop, queue: make(chan evidenceItem, 2),
+			dataBudget: budget, controlBudget: budget, dataSlots: 1, controlSlots: 1,
+			globalDataBudget: budget, globalControlReserve: budget,
+		}
+		wg.Go(func() {
+			<-start
+			if accepted, err := w.writeOwnedRecoveryAndData([]byte{1}, []byte{2}); err != nil {
+				t.Errorf("recovery failed: %v", err)
+			} else if accepted {
+				results <- w
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	stats := snapshotStats(s)
+	if len(results) != budget || stats.RawEvidencePendingBytes != 2*budget ||
+		stats.RawEvidenceHighWaterBytes != 2*budget || stats.QueueDropped != writers-budget {
+		t.Fatalf("accepted=%d, pending=%d, high water=%d, shed=%d", len(results),
+			stats.RawEvidencePendingBytes, stats.RawEvidenceHighWaterBytes, stats.QueueDropped)
+	}
+	for w := range results {
+		w.release(1, 1, 1, 1)
+	}
+	stats = snapshotStats(s)
+	if stats.RawEvidencePendingBytes != 0 || stats.RawEvidenceHighWaterBytes != 2*budget {
+		t.Fatalf("after release: pending=%d, high water=%d", stats.RawEvidencePendingBytes, stats.RawEvidenceHighWaterBytes)
 	}
 }
 
@@ -109,7 +199,7 @@ func TestEvidenceWriterAcceptsQuotaBurstWithinByteBudget(t *testing.T) {
 		}
 	}
 	s.mu.Lock()
-	pending := s.stats.RawEvidencePendingBytes
+	pending := s.rawEvidencePendingBytes()
 	fatal := s.fatal
 	s.mu.Unlock()
 	if pending > 4<<20 || fatal != nil {
@@ -139,7 +229,7 @@ func TestEvidenceWriterFailureAndBoundedStop(t *testing.T) {
 	}
 	close(slow.gate)
 	<-writer.done
-	if !s.stats.RawEvidenceDrainUnconfirmed || s.stats.RawEvidenceWriters != 0 || s.stats.RawEvidencePendingBytes != 0 {
+	if !s.stats.RawEvidenceDrainUnconfirmed || s.stats.RawEvidenceWriters != 0 || s.rawEvidencePendingBytes() != 0 {
 		t.Fatal(s.stats)
 	}
 }
@@ -282,7 +372,7 @@ func TestEvidenceWriterDropPolicyReservesControlBudgetDuringGlobalSaturation(t *
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if s.fatal != nil || s.stats.QueueDropped != 6 || s.stats.GapCounts["raw-tls/evidence_queue_shed/events"] != 6 {
+	if s.fatal != nil || s.rawEvidenceQueueDropped.Load() != 6 || s.stats.GapCounts["raw-tls/evidence_queue_shed/events"] != 6 {
 		t.Fatalf("unexpected stats: fatal=%v stats=%+v", s.fatal, s.stats)
 	}
 	lines := bytes.Split(bytes.TrimSpace(saved.Bytes()), []byte("\n"))

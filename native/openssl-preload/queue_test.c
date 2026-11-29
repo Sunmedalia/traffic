@@ -54,7 +54,134 @@ static void *producer(void *argument) {
     return NULL;
 }
 
+static void test_connection_deletion(void) {
+    const size_t stripe = 3, home = CONNECTION_WIDTH - 2;
+    void *keys[CONNECTION_WIDTH];
+    void *anchor = NULL;
+    size_t count = 0;
+    for (uintptr_t address = 16; count < CONNECTION_WIDTH || !anchor; address += 16) {
+        void *ssl = (void *)address;
+        uint64_t hash = connection_hash(ssl);
+        if (hash % CONNECTION_STRIPES != stripe)
+            continue;
+        if (connection_home(hash) == home && count < CONNECTION_WIDTH)
+            keys[count++] = ssl;
+        if (connection_home(hash) == home + 1)
+            anchor = ssl;
+    }
+
+    pthread_mutex_lock(&connection_mutex[stripe]);
+    struct connection *first = find_connection(keys[0], 1);
+    struct connection *fixed = find_connection(anchor, 1);
+    assert(first == &connections[stripe][home]);
+    assert(fixed == first + 1);
+    uint64_t generations[CONNECTION_WIDTH];
+    for (size_t i = 1; i < CONNECTION_WIDTH - 1; i++) {
+        struct connection *entry = find_connection(keys[i], 1);
+        assert(entry == &connections[stripe][(home + i + 1) % CONNECTION_WIDTH]);
+        entry->fd = (int)i;
+        generations[i] = entry->generation;
+    }
+    assert(find_connection(keys[CONNECTION_WIDTH - 1], 1) == NULL);
+
+    remove_connection(first);
+    assert(find_connection(keys[0], 0) == NULL);
+    assert(find_connection(anchor, 0) == fixed);
+    for (size_t i = 1; i < CONNECTION_WIDTH - 1; i++) {
+        struct connection *entry = find_connection(keys[i], 0);
+        assert(entry && entry->fd == (int)i && entry->generation == generations[i]);
+    }
+    struct connection *replacement = find_connection(keys[CONNECTION_WIDTH - 1], 1);
+    assert(replacement && replacement->fd == -1);
+    assert(find_connection(keys[0], 1) == NULL);
+    for (size_t i = 1; i < CONNECTION_WIDTH; i++) {
+        struct connection *entry = find_connection(keys[i], 0);
+        assert(entry);
+        remove_connection(entry);
+    }
+    remove_connection(find_connection(anchor, 0));
+    for (size_t i = 0; i < CONNECTION_WIDTH; i++)
+        assert(connections[stripe][i].ssl == NULL);
+    pthread_mutex_unlock(&connection_mutex[stripe]);
+}
+
+static void test_raw_event_boundary(int fd) {
+    struct queued_event *event = reserve_event(CHUNK_SIZE, 1, 1);
+    assert(event);
+    memset(&event->payload.body, 0, sizeof(event->payload.body));
+    strcpy(event->payload.body.direction, "read");
+    publish_event(event);
+    char message[EVENT_SIZE];
+    ssize_t n = recv(fd, message, sizeof(message) - 1, 0);
+    assert(n > 0);
+    message[n] = 0;
+    const char *payload = strstr(message, "\"data_b64\":\"");
+    assert(payload);
+    payload += strlen("\"data_b64\":\"");
+    assert(strspn(payload, "A") == CHUNK_SIZE * 4 / 3);
+    assert(!strcmp(payload + CHUNK_SIZE * 4 / 3, "\"}"));
+
+    /* Reject an invalid raw record and keep the next queue item deliverable. */
+    event = reserve_event(CHUNK_SIZE + 1, 1, 1);
+    assert(event);
+    memset(&event->payload.body, 0, sizeof(event->payload.body));
+    publish_event(event);
+    assert(send_event("next", 4));
+    n = recv(fd, message, sizeof(message) - 1, 0);
+    assert(n > 0);
+    message[n] = 0;
+    assert(strstr(message, "\"type\":\"loss\"") && strstr(message, "\"count\":1"));
+    expect_message(fd, "next");
+}
+
+static void test_endpoints(void) {
+    struct sockaddr_in server4 = { .sin_family = AF_INET };
+    server4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    struct sockaddr_in6 server6 = { .sin6_family = AF_INET6, .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+    for (int i = 0; i < 2; i++) {
+        int family = i ? AF_INET6 : AF_INET;
+        struct sockaddr *address = i ? (struct sockaddr *)&server6 : (struct sockaddr *)&server4;
+        socklen_t length = i ? sizeof(server6) : sizeof(server4);
+        int server = socket(family, SOCK_DGRAM, 0);
+        if (i && server < 0 && errno == EAFNOSUPPORT)
+            continue;
+        assert(server >= 0);
+        if (i && bind(server, address, length) < 0) {
+            assert(errno == EADDRNOTAVAIL);
+            close(server);
+            continue;
+        }
+        if (!i)
+            assert(bind(server, address, length) == 0);
+        assert(getsockname(server, address, &length) == 0);
+        int client = socket(family, SOCK_DGRAM, 0);
+        assert(client >= 0 && connect(client, address, length) == 0);
+        char local[128], peer[128], tiny[4];
+        size_t n = endpoint(server, 0, local, sizeof(local));
+        assert(n && n == strlen(local) + 1);
+        assert(endpoint(client, 1, peer, sizeof(peer)) == n && !strcmp(local, peer));
+        assert(!strncmp(local, i ? "[::1]:" : "127.0.0.1:", i ? 6 : 10));
+        unsigned port = ntohs(i ? server6.sin6_port : server4.sin_port);
+        assert(strtoul(strrchr(local, ':') + 1, NULL, 10) == port);
+        assert(!endpoint(client, 1, tiny, sizeof(tiny)));
+        close(client);
+        close(server);
+    }
+}
+
+static void test_monotonic_wait(void) {
+    assert(event_ready_initialized);
+    pthread_mutex_lock(&wait_mutex);
+    uint64_t deadline = monotonic_milliseconds() + 25;
+    wait_for_worker(deadline);
+    assert(monotonic_milliseconds() >= deadline);
+    pthread_mutex_unlock(&wait_mutex);
+}
+
 int main(void) {
+    test_monotonic_wait();
+    test_connection_deletion();
+    test_endpoints();
     char directory[] = "/tmp/traffic-queue-XXXXXX";
     assert(mkdtemp(directory));
     assert(snprintf(destination, sizeof(destination), "%s/events", directory) > 0);
@@ -81,6 +208,8 @@ int main(void) {
     for (int i = 2; i < EVENT_QUEUE; i++)
         expect_message(fd, "buf");
     pthread_mutex_unlock(&connection_mutex[0]);
+
+    test_raw_event_boundary(fd);
 
     /* Repeated wraparound with out-of-lock publication and four producers. */
     pthread_t producers[4];
@@ -113,6 +242,7 @@ int main(void) {
         pid_t child = fork();
         assert(child >= 0);
         if (child == 0) {
+            test_monotonic_wait();
             assert(ensure_worker());
             assert(send_event("kid", 3));
             exit(0);
@@ -136,11 +266,14 @@ int main(void) {
     publish(bad, "bad");
     pthread_mutex_unlock(&connection_mutex[0]);
     uint64_t deadline = monotonic_milliseconds() + 2000;
+    uint64_t failed_retry = 0;
     int failed = 0;
     while (monotonic_milliseconds() < deadline) {
         pthread_mutex_lock(&connection_mutex[0]);
         failed = __atomic_load_n(&transport_lost, __ATOMIC_ACQUIRE) > 0;
         if (failed) {
+            failed_retry = atomic_load(&retry_after);
+            assert(failed_retry != 0 && atomic_load(&transport_errno) != 0);
             /* Failed transmission must not free an unpublished tail slot. */
             assert(queue_length() == 1);
             assert(&events[atomic_load(&queue_read) % EVENT_QUEUE] == pending);
@@ -157,6 +290,7 @@ int main(void) {
     publish(pending, "old");
     ssize_t loss_length = recv(fd, data, sizeof(data) - 1, 0);
     assert(loss_length > 0);
+    assert(monotonic_milliseconds() >= failed_retry);
     data[loss_length] = 0;
     assert(strstr(data, "\"type\":\"loss\""));
     assert(strstr(data, "\"count\":2"));
@@ -204,15 +338,12 @@ int main(void) {
     assert(strstr(data, "\"type\":\"loss\""));
     expect_message(fd, "rec");
 
-    pthread_mutex_lock(&connection_mutex[0]);
-    atomic_store(&stop_deadline, monotonic_milliseconds() + 500);
-    __atomic_store_n(&stopping, 1, __ATOMIC_RELEASE);
-    pthread_cond_signal(&event_ready);
-    pthread_mutex_unlock(&connection_mutex[0]);
-    assert(pthread_join(worker, NULL) == 0);
-    atomic_store(&worker_running, 0);
-    if (event_socket >= 0) close(event_socket);
-    event_socket = -1;
+    deadline = monotonic_milliseconds() + 1000;
+    while (!atomic_load(&worker_sleeping) && monotonic_milliseconds() < deadline)
+        usleep(1000);
+    assert(atomic_load(&worker_sleeping));
+    shutdown_events();
+    assert(!atomic_load(&worker_running) && event_socket == -1);
     close(fd);
     assert(unlink(destination) == 0);
     assert(rmdir(directory) == 0);

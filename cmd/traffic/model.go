@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,9 +23,10 @@ type Store struct {
 	lastPacketNano     atomic.Int64
 	lastPacketPollNano atomic.Int64
 	lastTLSEventNano   atomic.Int64
+	plaintextObserved  atomic.Bool
 	probeGapTotals     map[string]uint64
 	iisAttached        bool
-	iisPlaintext       bool
+	iisPlaintext       atomic.Bool
 	checkMu            sync.Mutex
 	checks             map[string]captureCheck
 	probeCheck         func(session.Target) captureCheck
@@ -33,10 +36,15 @@ type Store struct {
 	packetDrops        map[string]uint64
 	fatal              error
 	dir                string
+	reportMu           sync.Mutex
 	mu                 sync.Mutex
 	stats              Stats
 
-	rawEvidenceControlPending uint64 // guarded by mu
+	// Data and control counts share one CAS so a recovery pair reserves both
+	// budgets together across writers. Each budget fits in 32 bits.
+	rawEvidencePending      atomic.Uint64
+	rawEvidenceHighWater    atomic.Uint64
+	rawEvidenceQueueDropped atomic.Uint64
 }
 
 func (s *Store) notePacketPoll(t time.Time) {
@@ -51,29 +59,26 @@ func (s *Store) notePacketPoll(t time.Time) {
 	}
 }
 
-func (s *Store) notePacketCaptured(t time.Time) {
-	s.packetCount.Add(1)
-	if t.IsZero() {
-		t = time.Now().UTC()
-	} else {
-		t = t.UTC()
+func (s *Store) notePacketBatch(count uint64, first, last int64) {
+	if count == 0 {
+		return
 	}
-	ns := t.UnixNano()
+	s.packetCount.Add(count)
 	for {
 		cur := s.firstPacketNano.Load()
-		if cur != 0 && cur <= ns {
+		if cur != 0 && cur <= first {
 			break
 		}
-		if s.firstPacketNano.CompareAndSwap(cur, ns) {
+		if s.firstPacketNano.CompareAndSwap(cur, first) {
 			break
 		}
 	}
 	for {
 		cur := s.lastPacketNano.Load()
-		if cur >= ns {
+		if cur >= last {
 			break
 		}
-		if s.lastPacketNano.CompareAndSwap(cur, ns) {
+		if s.lastPacketNano.CompareAndSwap(cur, last) {
 			break
 		}
 	}
@@ -97,7 +102,14 @@ func (s *Store) noteTLSEvent(t time.Time) {
 	}
 }
 
+func (s *Store) rawEvidencePendingBytes() uint64 {
+	return evidencePending(s.rawEvidencePending.Load()).total()
+}
+
 func (s *Store) syncAtomicStatsLocked() {
+	s.stats.RawEvidencePendingBytes = s.rawEvidencePendingBytes()
+	s.stats.RawEvidenceHighWaterBytes = max(s.stats.RawEvidenceHighWaterBytes, s.stats.RawEvidencePendingBytes, s.rawEvidenceHighWater.Load())
+	s.stats.QueueDropped = s.rawEvidenceQueueDropped.Load()
 	if n := s.packetCount.Load(); n > s.stats.Packets {
 		s.stats.Packets = n
 	}
@@ -134,13 +146,26 @@ func openStore(dir string, _ bool) (*Store, error) {
 	return &Store{dir: dir, stats: Stats{DiagnosticsVersion: 1, Started: time.Now().UTC(), State: "running", TLS: "disabled"}}, nil
 }
 func (s *Store) report() {
+	// Serialize status publications so they use the same temporary file and
+	// appear in snapshot order.
+	s.reportMu.Lock()
+	defer s.reportMu.Unlock()
+	stats := s.reportSnapshot()
+	b, err := json.MarshalIndent(stats, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := filepath.Join(s.dir, "status.tmp")
+	if os.WriteFile(tmp, b, 0600) == nil {
+		os.Rename(tmp, filepath.Join(s.dir, "status.json"))
+	}
+}
+
+func (s *Store) reportSnapshot() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.syncAtomicStatsLocked()
-	if s.targetTimes == nil {
-		s.targetTimes = map[string]session.Target{}
-	}
-	live := map[string]session.Target{}
+	live := make(map[string]session.Target, len(s.stats.Targets))
 	now := time.Now().UTC()
 	for i := range s.stats.Targets {
 		target := &s.stats.Targets[i]
@@ -159,11 +184,26 @@ func (s *Store) report() {
 		live[key] = *target
 	}
 	s.targetTimes = live
-	b, _ := json.MarshalIndent(s.stats, "", "  ")
-	tmp := filepath.Join(s.dir, "status.tmp")
-	if os.WriteFile(tmp, b, 0600) == nil {
-		os.Rename(tmp, filepath.Join(s.dir, "status.json"))
+	return s.cloneStatsLocked()
+}
+
+func (s *Store) cloneStatsLocked() Stats {
+	stats := s.stats
+	stats.ProbeTransports = maps.Clone(stats.ProbeTransports)
+	stats.PacketInterfaces = maps.Clone(stats.PacketInterfaces)
+	stats.ProbeExits = maps.Clone(stats.ProbeExits)
+	stats.GapCounts = maps.Clone(stats.GapCounts)
+	stats.Targets = slices.Clone(stats.Targets)
+	for i := range stats.Targets {
+		stats.Targets[i].Ports = slices.Clone(stats.Targets[i].Ports)
 	}
+	stats.IntegrityWarnings = slices.Clone(stats.IntegrityWarnings)
+	stats.Errors = slices.Clone(stats.Errors)
+	if stats.TLSMissingEstimate != nil {
+		estimate := *stats.TLSMissingEstimate
+		stats.TLSMissingEstimate = &estimate
+	}
+	return stats
 }
 func (s *Store) problem(err error) {
 	s.mu.Lock()

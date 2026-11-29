@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/Sunmedalia/traffic/internal/index"
+	"github.com/Sunmedalia/traffic/internal/replay"
 )
 
 func rawSession(dir string) bool {
@@ -26,16 +27,22 @@ func openRawStore(dir string) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		if report, columns, inspectErr := inspectAnalysis(dir, path); inspectErr == nil {
+		if report, layout, inspectErr := inspectAnalysis(dir, path); inspectErr == nil {
 			var setup []index.Statement
-			if !columns {
+			switch layout {
+			case layoutResults:
 				setup = legacyViews("main.results")
+			case layoutBlob:
+				// Engine 7 publishes no records view: assembling bodies needs
+				// a connection function, so the view is per connection.
+				setup = []index.Statement{{SQL: "CREATE TEMP VIEW records AS " + blobRecordsSelect("main.requests", "main.entries")}}
 			}
+			setup = append(setup, storedRecordsView(layout == layoutBlob))
 			db, err := index.OpenReader(analysisURL(path, "ro"), storeReaders, setup...)
 			if err != nil {
 				return nil, err
 			}
-			return &Store{db: db, dir: dir, analysis: report}, nil
+			return &Store{db: db, dir: dir, reader: true, analysis: report}, nil
 		}
 	}
 	// Each :memory: connection is a separate database, so keep exactly one.
@@ -44,9 +51,9 @@ func openRawStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(`CREATE TABLE requests(id TEXT PRIMARY KEY,time TEXT,client TEXT,alert INTEGER,data BLOB);` + entriesTable + `;CREATE VIEW records AS ` + recordsSelect("requests", "entries")); err != nil {
+	if _, err = db.Exec(replay.RequestsTable + `;` + entriesTable + `;CREATE VIEW records AS ` + blobRecordsSelect("requests", "entries") + `;` + storedRecordsView(true).SQL); err != nil {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db, dir: dir, analysisNote: "原始采集会话尚未还原或输入已变化；请运行 traffic-console analyze，或在 Web「分析」页中开始分析"}, nil
+	return &Store{db: db, dir: dir, reader: true, analysisNote: "原始采集会话尚未还原或输入已变化；请运行 traffic-console analyze，或在 Web「分析」页中开始分析"}, nil
 }
