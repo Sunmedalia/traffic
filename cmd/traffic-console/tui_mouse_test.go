@@ -458,3 +458,133 @@ func TestTUIOverviewTimelineClicks(t *testing.T) {
 		t.Fatal("second click did not open the column")
 	}
 }
+
+func TestTUIColumnDrag(t *testing.T) {
+	m := tuiPagedModel(t)
+	width, _ := m.listBox()
+	before, _ := m.listColumns(width)
+	method := before[2]
+	if method.id != tuiColMethod {
+		t.Fatalf("third column is %d", method.id)
+	}
+	b := zoneOf(t, m, fmt.Sprintf("col:%d", tuiColMethod))
+	m.Update(tea.MouseClickMsg{X: b.x0, Y: b.y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: b.x0 + 5, Y: b.y, Button: tea.MouseLeft})
+	m.Update(tea.MouseReleaseMsg{X: b.x0 + 5, Y: b.y, Button: tea.MouseLeft})
+	if m.colDrag != nil || m.colWidths[tuiColMethod] != method.width+5 {
+		t.Fatalf("method width %d, want %d", m.colWidths[tuiColMethod], method.width+5)
+	}
+	// The boundary moved with the column, and later columns follow it.
+	if moved := zoneOf(t, m, fmt.Sprintf("col:%d", tuiColMethod)); moved.x0 != b.x0+5 {
+		t.Fatalf("boundary at %d, want %d", moved.x0, b.x0+5)
+	}
+	// A column cannot crowd out the URL or vanish.
+	m.lastClickAt = time.Time{}
+	m.Update(tea.MouseClickMsg{X: b.x0 + 5, Y: b.y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: 10000, Y: b.y, Button: tea.MouseLeft})
+	m.Update(tea.MouseReleaseMsg{X: 10000, Y: b.y, Button: tea.MouseLeft})
+	cols, _ := m.listColumns(width)
+	used := 0
+	for _, c := range cols {
+		used += c.width
+	}
+	if width-used != tuiColURLMin {
+		t.Fatalf("URL left %d columns", width-used)
+	}
+	for _, line := range strings.Split(m.View().Content, "\n") {
+		if termansi.StringWidth(line) > m.width {
+			t.Fatal("widened column overflows")
+		}
+	}
+	m.lastClickAt = time.Time{}
+	b = zoneOf(t, m, fmt.Sprintf("col:%d", tuiColMethod))
+	m.Update(tea.MouseClickMsg{X: b.x0, Y: b.y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: -100, Y: b.y, Button: tea.MouseLeft})
+	m.Update(tea.MouseReleaseMsg{X: -100, Y: b.y, Button: tea.MouseLeft})
+	if m.colWidths[tuiColMethod] != tuiColMin {
+		t.Fatalf("method shrank to %d", m.colWidths[tuiColMethod])
+	}
+	// A double click on the boundary restores the automatic width.
+	b = zoneOf(t, m, fmt.Sprintf("col:%d", tuiColMethod))
+	m.lastClickAt = time.Time{}
+	for range 2 {
+		m.Update(tea.MouseClickMsg{X: b.x0, Y: b.y, Button: tea.MouseLeft})
+		m.Update(tea.MouseReleaseMsg{X: b.x0, Y: b.y, Button: tea.MouseLeft})
+	}
+	if m.colWidths[tuiColMethod] != 0 {
+		t.Fatalf("double click kept width %d", m.colWidths[tuiColMethod])
+	}
+}
+
+func dragColumnBy(t *testing.T, m *tuiModel, col, by int) {
+	t.Helper()
+	m.lastClickAt = time.Time{}
+	b := zoneOf(t, m, fmt.Sprintf("col:%d", col))
+	m.Update(tea.MouseClickMsg{X: b.x0, Y: b.y, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: b.x0 + by, Y: b.y, Button: tea.MouseLeft})
+	m.Update(tea.MouseReleaseMsg{X: b.x0 + by, Y: b.y, Button: tea.MouseLeft})
+}
+
+// Widths dragged in a wide list fit beside a detail, where the boundaries stay
+// on screen, and return when the list is wide again.
+func TestTUIColumnWidthsFitNarrowList(t *testing.T) {
+	m := tuiPagedModel(t)
+	dragColumnBy(t, m, tuiColMethod, 70)
+	wide := m.colWidths[tuiColMethod]
+	runLoad(m, clickZone(t, m, "row:3"))
+	if !m.split() {
+		t.Fatal("detail should open beside the list")
+	}
+	room := func() int {
+		width, _ := m.listBox()
+		cols, _ := m.listColumns(width)
+		for _, c := range cols {
+			width -= c.width
+		}
+		return width
+	}
+	if room() != tuiColURLMin {
+		t.Fatalf("URL left %d columns beside the detail", room())
+	}
+	if b := zoneOf(t, m, fmt.Sprintf("col:%d", tuiColStatus)); b.x1 <= b.x0 {
+		t.Fatal("the last boundary is off screen")
+	}
+	if m.colWidths[tuiColMethod] != wide {
+		t.Fatalf("opening a detail changed the width to %d", m.colWidths[tuiColMethod])
+	}
+	// Growing a column with no room left changes nothing, and never shrinks it.
+	width, _ := m.listBox()
+	before, _ := m.listColumns(width)
+	dragColumnBy(t, m, tuiColStatus, 5)
+	if after, _ := m.listColumns(width); after[3].width != before[3].width {
+		t.Fatalf("status went from %d to %d", before[3].width, after[3].width)
+	}
+	m.details = false
+	m.resize()
+	width, _ = m.listBox()
+	if cols, _ := m.listColumns(width); cols[2].width != wide {
+		t.Fatalf("method is %d in the wide list, want %d", cols[2].width, wide)
+	}
+	// Narrowing another column beside the detail must not let method grow back.
+	m.details = true
+	m.resize()
+	width, _ = m.listBox()
+	before, _ = m.listColumns(width)
+	dragColumnBy(t, m, tuiColTime, -4)
+	after, _ := m.listColumns(width)
+	if after[0].width != before[0].width-4 || after[2].width != before[2].width {
+		t.Fatalf("columns %v became %v", before, after)
+	}
+}
+
+// Columns the list gives automatically are never narrowed to fit.
+func TestFitColumnsKeepsAutomaticWidths(t *testing.T) {
+	auto := [tuiColCount]int{tuiColTime: 15, tuiColLevel: 3, tuiColMethod: 7, tuiColStatus: 7}
+	cols := []tuiListColumn{{tuiColTime, 15}, {tuiColLevel, 3}, {tuiColMethod, 40}, {tuiColStatus, 4}}
+	fitColumns(cols, auto, 30)
+	for i, want := range []int{15, 3, 7, 4} {
+		if cols[i].width != want {
+			t.Fatalf("columns %v", cols)
+		}
+	}
+}

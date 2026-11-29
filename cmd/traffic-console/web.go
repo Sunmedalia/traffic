@@ -34,7 +34,7 @@ var webAssets embed.FS
 
 // webScripts are the page's classic scripts, loaded in this order by
 // index.html. They share one global scope; main.js runs boot() last.
-var webScripts = []string{"app.js", "decoder.js", "rules.js", "analysis.js", "main.js"}
+var webScripts = []string{"app.js", "decoder.js", "rules.js", "analysis.js", "columns.js", "main.js"}
 
 // webAssetTags lets browsers revalidate the embedded assets instead of
 // downloading them on every page load.
