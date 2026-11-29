@@ -182,6 +182,8 @@ function bind() {
     save('detail-width', '');
   });
 
+  bindColumns(document.querySelector('.rows-table'), $('rows-wrap'));
+
   // Keep the selected view and copy action in sync when the panes become a pair.
   let showingMessagePair = false;
   new ResizeObserver(() => {

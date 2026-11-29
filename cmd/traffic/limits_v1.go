@@ -71,6 +71,9 @@ func limitResourcesV1(data []byte) (func(), error) {
 				return nil, err
 			}
 		}
+		if controller == "cpu" {
+			lowerGroupWeight(group, "cpu.shares", niceWeights[collectorNice])
+		}
 		if controller == "memory" {
 			if _, err := os.Stat(filepath.Join(group, "memory.memsw.limit_in_bytes")); err == nil {
 				if err := os.WriteFile(filepath.Join(group, "memory.memsw.limit_in_bytes"), []byte(strconv.FormatInt(int64(collectorMemoryMiB)<<20, 10)), 0600); err != nil {

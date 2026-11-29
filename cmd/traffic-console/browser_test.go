@@ -64,8 +64,12 @@ func TestBrowserSwitchRejectsOldSessionResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	generation := m.generation
+	m.child.colWidths[tuiColMethod] = 12
 	if err := m.openSession(second.dir); err != nil {
 		t.Fatal(err)
+	}
+	if m.child.colWidths[tuiColMethod] != 12 {
+		t.Fatal("column widths were lost when the session changed")
 	}
 	m.Update(sessionChildMsg{generation, tuiLoaded{Version: 0, Snapshot: tuiSnapshot{Count: 999}}})
 	if m.child.snapshot.Count != 1 {

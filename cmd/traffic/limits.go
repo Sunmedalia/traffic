@@ -57,6 +57,7 @@ func limitResources() (func(), error) {
 			}
 		}
 		if configured {
+			lowerGroupWeight(group, "cpu.weight", cgroupV2Weight(collectorNice))
 			cleanup := func() {
 				if err := os.WriteFile(filepath.Join(origin, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
 					_ = os.WriteFile(filepath.Join(root, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0600)
@@ -78,6 +79,37 @@ func limitResources() (func(), error) {
 
 var resourceControlVersion = "cgroup-v2"
 
+// resourceGroupWeight describes the CPU weight set on the collector's group;
+// empty when none was set.
+var resourceGroupWeight string
+
 func resourceLimitDescription() string {
-	return fmt.Sprintf("%s: %dMiB, %d%% of one CPU", resourceControlVersion, collectorMemoryMiB, collectorCPUPercent)
+	description := fmt.Sprintf("%s: %dMiB, %d%% of one CPU", resourceControlVersion, collectorMemoryMiB, collectorCPUPercent)
+	if resourceGroupWeight != "" {
+		description += ", " + resourceGroupWeight
+	}
+	return description
+}
+
+// niceWeights is the kernel's scheduler weight for nice 0 to 19
+// (sched_prio_to_weight). Nice only orders threads inside one CPU group, and
+// the collector has a group of its own, so the group carries the weight that
+// --collector-nice stands for.
+var niceWeights = [...]int{1024, 820, 655, 526, 423, 335, 272, 215, 172, 137, 110, 87, 70, 56, 45, 36, 29, 23, 18, 15}
+
+// cgroupV2Weight scales nice to cpu.weight, where 100 is nice 0.
+func cgroupV2Weight(nice int) int { return max(1, (niceWeights[nice]*100+512)/1024) }
+
+// lowerGroupWeight sets the group's share of contended CPU. It is best
+// effort: the quota still caps the collector without it. A weight competes
+// only with the group's siblings, so it does not order the collector against
+// services in another branch of the hierarchy.
+func lowerGroupWeight(group, file string, weight int) {
+	resourceGroupWeight = ""
+	if collectorNice == 0 {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(group, file), []byte(strconv.Itoa(weight)), 0600); err == nil {
+		resourceGroupWeight = fmt.Sprintf("%s %d", file, weight)
+	}
 }
