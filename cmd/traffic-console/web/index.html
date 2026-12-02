@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <title>Traffic 流量分析</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230b0e13'/%3E%3Cpath d='M2 9h3l1.5-5 3 9L11 7h3' fill='none' stroke='%233dd6c4' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='7' fill='%230b111c' stroke='%233dd6c4' stroke-opacity='.35'/%3E%3Cpath d='M8 13v-2.6c0-.8.4-1.4 1.1-1.8L15.3 5.5c.4-.2 1-.2 1.4 0l6.2 3.1c.7.4 1.1 1 1.1 1.8V13' fill='none' stroke='%235b9dff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M8 19v2.6c0 .8.4 1.4 1.1 1.8l6.2 3.1c.4.2 1 .2 1.4 0l6.2-3.1c.7-.4 1.1-1 1.1-1.8V19' fill='none' stroke='%234fcf88' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M5 16h5.5l1.7-3 2.2 6.8 3.2-9.6 2.5 7.8 1.8-2H27' fill='none' stroke='%233dd6c4' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='17.6' cy='10.2' r='2.1' fill='%23ff6161'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
   <button type="button" class="ghost icon sidebar-toggle" id="sidebar-toggle" aria-controls="mainnav" aria-expanded="true" aria-label="收起侧边栏" hidden>
     <span class="sidebar-icon" aria-hidden="true"></span>
   </button>
-  <a class="brand" href="#/" title="会话列表"><span class="brand-mark" aria-hidden="true"></span>TRAFFIC</a>
+  <a class="brand" href="#/" title="会话列表"><svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="7" fill="#0b111c" stroke="#3dd6c4" stroke-opacity=".35"/><path d="M8 13v-2.6c0-.8.4-1.4 1.1-1.8L15.3 5.5c.4-.2 1-.2 1.4 0l6.2 3.1c.7.4 1.1 1 1.1 1.8V13" fill="none" stroke="#5b9dff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 19v2.6c0 .8.4 1.4 1.1 1.8l6.2 3.1c.4.2 1 .2 1.4 0l6.2-3.1c.7-.4 1.1-1 1.1-1.8V19" fill="none" stroke="#4fcf88" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 16h5.5l1.7-3 2.2 6.8 3.2-9.6 2.5 7.8 1.8-2H27" fill="none" stroke="#3dd6c4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="17.6" cy="10.2" r="2.1" fill="#ff6161"/></svg>TRAFFIC</a>
   <nav class="tabs session-tabs" id="session-tabs" role="tablist" aria-label="会话视图" hidden>
     <button type="button" role="tab" data-tab="overview" title="概览（快捷键 1）">概览</button>
     <button type="button" role="tab" data-tab="requests" title="请求（快捷键 2）">请求<span class="badge" id="count-requests"></span></button>

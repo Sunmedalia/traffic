@@ -1,22 +1,102 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
-  <title id="title">traffic — Capture. Inspect. Preserve.</title>
-  <desc id="desc">A website incident response tool connecting network capture, traffic inspection, and evidence.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="banner-title banner-desc">
+  <title id="banner-title">traffic — 网站应急响应流量采集与分析</title>
+  <desc id="banner-desc">Website incident response tool connecting packet capture, plaintext TLS probes, offline inspection, and verifiable SHA-256 evidence.</desc>
   <defs>
-    <linearGradient id="bg" x2="1" y2="1"><stop stop-color="#101c2d"/><stop offset="1" stop-color="#152e36"/></linearGradient>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="#c3e5e5" stroke-opacity=".05"/></pattern>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B111C"/>
+      <stop offset="55%" stop-color="#0F1F2C"/>
+      <stop offset="100%" stop-color="#113139"/>
+    </linearGradient>
+    <radialGradient id="glow-l" cx="152" cy="160" r="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3DD6C4" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#3DD6C4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-r" cx="980" cy="128" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6161" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#3DD6C4" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0B111C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7CF7E4" stop-opacity="0.34"/>
+      <stop offset="50%" stop-color="#3DD6C4" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#5B9DFF" stop-opacity="0.24"/>
+    </linearGradient>
+    <linearGradient id="icon-bg" x1="0" y1="0" x2="176" y2="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D1624"/>
+      <stop offset="100%" stop-color="#12363F"/>
+    </linearGradient>
+    <linearGradient id="shield-top" x1="40" y1="30" x2="136" y2="75" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B9DFF"/>
+      <stop offset="100%" stop-color="#3DD6C4"/>
+    </linearGradient>
+    <linearGradient id="shield-bot" x1="40" y1="104" x2="136" y2="148" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2FA39A"/>
+      <stop offset="100%" stop-color="#4FCF88"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#5B9DFF"/>
+      <stop offset="45%" stop-color="#3DD6C4"/>
+      <stop offset="100%" stop-color="#4FCF88"/>
+    </linearGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse">
+      <path d="M36 0H0V36" fill="none" stroke="#9BE5DC" stroke-opacity="0.05" stroke-width="1"/>
+    </pattern>
+    <clipPath id="banner-clip">
+      <rect width="1200" height="320" rx="22"/>
+    </clipPath>
   </defs>
-  <rect width="1200" height="320" rx="20" fill="url(#bg)"/>
-  <rect width="1200" height="320" rx="20" fill="url(#grid)"/>
-  <rect x="58" y="55" width="6" height="210" rx="3" fill="#67e8c1"/>
-  <text x="86" y="86" font-family="monospace" font-size="14" letter-spacing="3" fill="#9eb4c3">WEBSITE INCIDENT RESPONSE</text>
-  <text x="82" y="174" font-family="Arial,Helvetica,sans-serif" font-size="88" font-weight="700" letter-spacing="-4" fill="#f4f8fa">traffic<tspan fill="#67e8c1">.</tspan></text>
-  <text x="86" y="222" font-family="Arial,Helvetica,sans-serif" font-size="22" fill="#c3d5df">Capture. Inspect. Preserve.</text>
-  <text x="86" y="260" font-family="monospace" font-size="14" fill="#8ca7b7">HTTP / HTTPS  ·  TUI / WEB / JSON</text>
-  <path d="M660 158h65l24-49 37 102 31-53h42l22-27 24 27h65" fill="none" stroke="#67e8c1" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="645" y="79" width="355" height="161" rx="12" fill="none" stroke="#7da3ac" stroke-opacity=".3"/>
-  <circle cx="1028" cy="107" r="7" fill="#f5b879"/>
-  <circle cx="1064" cy="158" r="7" fill="#67e8c1"/>
-  <circle cx="1028" cy="209" r="7" fill="#84b8ef"/>
-  <path d="M1000 107h20m-20 51h56m-56 51h20" stroke="#7da3ac" stroke-opacity=".5" stroke-width="2"/>
-  <text x="660" y="278" font-family="monospace" font-size="13" letter-spacing="2" fill="#9eb4c3">PACKETS → REQUESTS → EVIDENCE</text>
+
+  <g clip-path="url(#banner-clip)">
+    <rect width="1200" height="320" fill="url(#bg)"/>
+    <rect width="1200" height="320" fill="url(#grid)"/>
+    <circle cx="152" cy="160" r="220" fill="url(#glow-l)"/>
+    <circle cx="980" cy="128" r="240" fill="url(#glow-r)"/>
+  </g>
+  <rect x="1" y="1" width="1198" height="318" rx="21" fill="none" stroke="url(#rim)" stroke-width="2"/>
+
+  <!-- Embedded brand icon mark (left) -->
+  <g transform="translate(56, 72)">
+    <rect width="176" height="176" rx="42" fill="url(#icon-bg)" stroke="#5CEAD7" stroke-opacity="0.34" stroke-width="2"/>
+    <path d="M88 34 L134 56 L134 120 L88 142 L42 120 L42 56 Z" fill="#0B1722" fill-opacity="0.85"/>
+    <path d="M40 72 V58 C40 54 42 51 46 49 L84 31 C86.5 29.8 89.5 29.8 92 31 L130 49 C134 51 136 54 136 58 V72"
+          fill="none" stroke="url(#shield-top)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M40 104 V118 C40 122 42 125 46 127 L84 145 C86.5 146.2 89.5 146.2 92 145 L130 127 C134 125 136 122 136 118 V104"
+          fill="none" stroke="url(#shield-bot)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M24 88 H56 L66 72 L79 109 L97 57 L112 99 L123 88 H152"
+          fill="none" stroke="url(#wave)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="24" cy="88" r="5.5" fill="#0D1926" stroke="#5B9DFF" stroke-width="3"/>
+    <circle cx="152" cy="88" r="5.5" fill="#0D1F24" stroke="#4FCF88" stroke-width="3"/>
+    <circle cx="97" cy="57" r="9.5" fill="#FF6161" fill-opacity="0.25"/>
+    <circle cx="97" cy="57" r="4.8" fill="#FF6161" stroke="#FFF1F1" stroke-width="1.6"/>
+  </g>
+
+  <!-- Title and subtitle -->
+  <text x="268" y="106" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" letter-spacing="3" fill="#67D8C9">WEBSITE INCIDENT RESPONSE</text>
+  <text x="264" y="176" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="76" font-weight="700" letter-spacing="-3" fill="#F2F7FA">traffic<tspan fill="#3DD6C4">.</tspan></text>
+  <text x="268" y="216" font-family="system-ui,-apple-system,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif" font-size="19" fill="#C4D6E0">Capture · Inspect · Preserve</text>
+  <text x="268" y="248" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" fill="#829DB0">HTTP / HTTPS  ·  Linux &amp; Windows  ·  TUI / Web / JSON</text>
+
+  <!-- Right diagnostic telemetry panel -->
+  <rect x="772" y="64" width="372" height="192" rx="16" fill="#09121C" fill-opacity="0.68" stroke="#5CEAD7" stroke-opacity="0.24" stroke-width="1.5"/>
+  <circle cx="796" cy="88" r="4.5" fill="#FF6161"/>
+  <circle cx="812" cy="88" r="4.5" fill="#F2A93B"/>
+  <circle cx="828" cy="88" r="4.5" fill="#4FCF88"/>
+  <text x="850" y="92" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" letter-spacing="1.2" fill="#7D98A8">SESSION TELEMETRY</text>
+
+  <path d="M798 168 H844 L862 138 L884 200 L912 120 L938 184 L956 168 H992 L1010 148 L1030 168 H1108"
+        fill="none" stroke="url(#wave)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="912" cy="120" r="11" fill="#FF6161" fill-opacity="0.24"/>
+  <circle cx="912" cy="120" r="5" fill="#FF6161" stroke="#FFF1F1" stroke-width="1.4"/>
+  <circle cx="1108" cy="168" r="5" fill="#4FCF88"/>
+
+  <!-- Pipeline footer inside panel -->
+  <line x1="796" y1="216" x2="1120" y2="216" stroke="#7DA3AC" stroke-opacity="0.18" stroke-width="1"/>
+  <circle cx="804" cy="236" r="4" fill="#5B9DFF"/>
+  <text x="816" y="240" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#9BB3C2">CAPTURE</text>
+  <text x="880" y="240" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#547082">→</text>
+  <circle cx="904" cy="236" r="4" fill="#3DD6C4"/>
+  <text x="916" y="240" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#9BB3C2">ANALYZE</text>
+  <text x="980" y="240" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#547082">→</text>
+  <circle cx="1004" cy="236" r="4" fill="#4FCF88"/>
+  <text x="1016" y="240" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" fill="#9BB3C2">SHA-256 ZIP</text>
 </svg>
