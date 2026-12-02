@@ -33,6 +33,18 @@ func (m tuiModel) timelineColumns(data *sessionTimeline, width int) []tuiTimelin
 	if data == nil || data.Total == 0 || len(data.Buckets) == 0 {
 		return nil
 	}
+	key := tuiTimelineColsKey{
+		data:        data,
+		width:       width,
+		total:       data.Total,
+		granularity: data.Granularity,
+		bucketCount: len(data.Buckets),
+		first:       data.Buckets[0].Time,
+		last:        data.Buckets[len(data.Buckets)-1].Time,
+	}
+	if m.cache != nil && m.cache.timelineValid && m.cache.timelineKey == key {
+		return m.cache.timelineCols
+	}
 	step := time.Duration(max(1, data.Granularity)) * time.Second
 	start, err := time.Parse(time.RFC3339, data.Buckets[0].Time)
 	if err != nil {
@@ -61,6 +73,12 @@ func (m tuiModel) timelineColumns(data *sessionTimeline, width int) []tuiTimelin
 		c := &columns[index*cols/n]
 		c.requests += bucket.Requests
 		c.alerts += bucket.Alerts
+	}
+	if m.cache != nil {
+		m.cache.timelineCols = columns
+		m.cache.timelineKey = key
+		m.cache.timelineValid = true
+		m.cache.timelineBuilds++
 	}
 	return columns
 }

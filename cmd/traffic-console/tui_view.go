@@ -948,8 +948,16 @@ func (m *tuiModel) scrollHelp(key string) {
 }
 
 // View draws the frame without its click zones and asks for mouse input.
-func (m tuiModel) View() tea.View {
-	frame, _ := tuiHitScan(m.render())
+func (m *tuiModel) View() tea.View {
+	cache := m.ensureCache()
+	frame, zones := tuiHitScan(m.render())
+	if key, cacheable := m.zoneCacheKey(); cacheable {
+		cache.zones = zones
+		cache.zonesKey = key
+		cache.zonesValid = true
+	} else {
+		cache.zonesValid = false
+	}
 	view := tea.NewView(frame)
 	view.AltScreen = true
 	if !m.noMouse {

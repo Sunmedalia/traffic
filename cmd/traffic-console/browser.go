@@ -118,6 +118,7 @@ type sessionChildMsg struct {
 type sessionBrowser struct {
 	ctx                     context.Context
 	roots                   []string
+	discovery               *discoveryCache
 	entries                 []sessionEntry
 	selected, width, height int
 	scanning, editing       bool
@@ -328,7 +329,7 @@ func runSessionBrowser(dir, root, rulesDir string, refresh time.Duration, filter
 	input.SetVirtualCursor(true)
 	input.CharLimit = 4096
 	input.SetWidth(74)
-	m := &sessionBrowser{ctx: ctx, roots: sessionRoots(root), refresh: refresh, filter: filter, rulesDir: rulesDir, width: 80, height: 24, path: input, query: newSessionQuery()}
+	m := &sessionBrowser{ctx: ctx, roots: sessionRoots(root), discovery: newDiscoveryCache(), refresh: refresh, filter: filter, rulesDir: rulesDir, width: 80, height: 24, path: input, query: newSessionQuery()}
 	defer m.closeSession()
 	if dir != "" {
 		m.autoOpened = true
@@ -347,15 +348,19 @@ func (m *sessionBrowser) closeSession() {
 	}
 	if m.child != nil {
 		m.msgLayout, m.listShare, m.listRatio, m.colWidths, m.noMouse = m.child.msgLayout, m.child.listShare, m.child.listRatio, m.child.colWidths, m.child.noMouse
-		m.child.store.db.Close()
+		m.child.close()
 		m.child = nil
 	}
 	m.generation++
 }
 func (m *sessionBrowser) openSession(dir string) error {
+	state := probeTUIStoreState(dir)
 	s, err := openStoreSingle(dir)
 	if err != nil {
 		return fmt.Errorf("无法打开会话: %w", err)
+	}
+	if (s.analysis != nil || s.analysisPath != "") && !state.hasAnalysis {
+		state = probeTUIStoreState(dir)
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
 	checkCtx, stop := context.WithTimeout(ctx, 3*time.Second)
@@ -369,7 +374,7 @@ func (m *sessionBrowser) openSession(dir string) error {
 	m.closeSession()
 	m.childCancel = cancel
 	m.lastDir = dir
-	m.child = &tuiModel{ctx: ctx, store: s, refresh: m.refresh, rulesDir: m.rulesDir, filter: m.filter, snapshot: snapshot, title: sessionTitle(dir), width: m.width, height: m.height, alertView: viewList, msgLayout: m.msgLayout, listShare: m.listShare, listRatio: m.listRatio, colWidths: m.colWidths, noMouse: m.noMouse}
+	m.child = &tuiModel{ctx: ctx, store: s, reader: newTUIStoreSlot(dir, s, state), cache: &tuiViewCache{}, refresh: m.refresh, rulesDir: m.rulesDir, filter: m.filter, snapshot: snapshot, title: sessionTitle(dir), width: m.width, height: m.height, alertView: viewList, msgLayout: m.msgLayout, listShare: m.listShare, listRatio: m.listRatio, colWidths: m.colWidths, noMouse: m.noMouse}
 	m.child.resize()
 	return nil
 }
@@ -403,8 +408,12 @@ func (m *sessionBrowser) scan() tea.Cmd {
 		return nil
 	}
 	m.scanning = true
+	if m.discovery == nil {
+		m.discovery = newDiscoveryCache()
+	}
+	cache := m.discovery
 	roots := append([]string(nil), m.roots...)
-	return func() tea.Msg { return discoverSessions(m.ctx, roots) }
+	return func() tea.Msg { return discoverSessions(m.ctx, roots, cache) }
 }
 func (m *sessionBrowser) Init() tea.Cmd {
 	if m.child != nil {

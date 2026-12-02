@@ -24,11 +24,34 @@ type webAnalysisJob struct {
 	Report    *analysisReport `json:"report,omitempty"`
 }
 
+func slimAnalysisReport(r *analysisReport) *analysisReport {
+	if r == nil {
+		return nil
+	}
+	ruleCount := r.RuleCount
+	if ruleCount == 0 && len(r.Rules) > 0 {
+		ruleCount = len(r.Rules)
+	}
+	return &analysisReport{
+		Reconstructed:        r.Reconstructed,
+		EngineVersion:        r.EngineVersion,
+		Completed:            r.Completed,
+		Transactions:         r.Transactions,
+		Alerts:               r.Alerts,
+		RulesSHA256:          r.RulesSHA256,
+		RuleCount:            ruleCount,
+		ReconstructionReused: r.ReconstructionReused,
+		ReconstructedAt:      r.ReconstructedAt,
+		ScanSkipped:          r.ScanSkipped,
+	}
+}
+
 func cloneWebAnalysisJob(job *webAnalysisJob) *webAnalysisJob {
 	if job == nil {
 		return nil
 	}
 	copyJob := *job
+	copyJob.Report = slimAnalysisReport(job.Report)
 	return &copyJob
 }
 
@@ -112,7 +135,7 @@ func (w *webServer) handleAnalyze(rw http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			job.State = "succeeded"
-			job.Report = &report
+			job.Report = slimAnalysisReport(&report)
 			if w.stores != nil {
 				w.stores.invalidateDir(dir)
 			}

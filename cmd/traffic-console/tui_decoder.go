@@ -24,16 +24,43 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-const tuiDecodeInput = 1 << 20
-const tuiDecodeOutput = 16 << 20
+const (
+	tuiDecodeInput       = 1 << 20
+	tuiDecodeOutput      = 16 << 20
+	tuiDecodeProbe       = 4096
+	tuiDecodeTextPreview = 256 << 10
+	tuiBinarySampleBytes = 64 << 10
+)
 
 type tuiDecodeFunc func([]byte) ([]byte, error)
 
 type tuiDecodeKind struct {
+	key          string
 	label, title string
 	run          tuiDecodeFunc
 	// gzip only applies to compressed bytes; trying it is the check.
 	compressed bool
+}
+
+// trimUTF8Prefix returns a prefix of b at most limit bytes long without
+// splitting a valid multi-byte UTF-8 rune at the boundary.
+func trimUTF8Prefix(b []byte, limit int) []byte {
+	if limit <= 0 || len(b) <= limit {
+		return b
+	}
+	if utf8.RuneStart(b[limit]) {
+		return b[:limit]
+	}
+	for i := limit - 1; i >= max(0, limit-3); i-- {
+		if utf8.RuneStart(b[i]) {
+			r, size := utf8.DecodeRune(b[i:])
+			if r != utf8.RuneError && i+size > limit {
+				return b[:i]
+			}
+			break
+		}
+	}
+	return b[:limit]
 }
 
 var tuiHTMLNamed = map[string]string{"amp": "&", "lt": "<", "gt": ">", "quot": `"`, "apos": "'", "nbsp": " ", "sol": "/", "colon": ":", "lpar": "(", "rpar": ")", "equals": "=", "semi": ";", "comma": ",", "period": ".", "excl": "!", "num": "#", "percnt": "%", "plus": "+", "lsqb": "[", "rsqb": "]", "lcub": "{", "rcub": "}", "bsol": `\`, "grave": "`", "Tab": "\t", "NewLine": "\n"}
@@ -229,29 +256,116 @@ func tuiInflate(in []byte) ([]byte, error) {
 }
 
 var tuiDecoders = []tuiDecodeKind{
-	{label: "URL", title: "百分号解码，+ 视为空格", run: tuiPercent(true)},
-	{label: "URL（保留 +）", title: "百分号解码，+ 保持原样（路径、Cookie 常用）", run: tuiPercent(false)},
-	{label: "Base64", title: "标准或 URL 安全 Base64，自动补齐 =", run: tuiBase64},
-	{label: "Hex", title: `十六进制，可带 0x、\x、% 或空格分隔`, run: tuiHex},
-	{label: "HTML 实体", title: "&lt; &#60; &#x3c; 等", run: tuiHTML},
-	{label: "Unicode / JS 转义", title: `\uXXXX、\u{…}、%uXXXX、\xHH、\n 等`, run: tuiUnicode},
-	{label: "JWT", title: "解出 JWT 的头部与载荷（不校验签名）", run: tuiJWT},
-	{label: "Gzip / Deflate", title: "解压 gzip、zlib 或原始 deflate 字节", run: tuiInflate, compressed: true},
+	{key: "url", label: "URL", title: "百分号解码，+ 视为空格", run: tuiPercent(true)},
+	{key: "url-raw", label: "URL（保留 +）", title: "百分号解码，+ 保持原样（路径、Cookie 常用）", run: tuiPercent(false)},
+	{key: "base64", label: "Base64", title: "标准或 URL 安全 Base64，自动补齐 =", run: tuiBase64},
+	{key: "hex", label: "Hex", title: `十六进制，可带 0x、\x、% 或空格分隔`, run: tuiHex},
+	{key: "html", label: "HTML 实体", title: "&lt; &#60; &#x3c; 等", run: tuiHTML},
+	{key: "unicode", label: "Unicode / JS 转义", title: `\uXXXX、\u{…}、%uXXXX、\xHH、\n 等`, run: tuiUnicode},
+	{key: "jwt", label: "JWT", title: "解出 JWT 的头部与载荷（不校验签名）", run: tuiJWT},
+	{key: "gzip", label: "Gzip / Deflate", title: "解压 gzip、zlib 或原始 deflate 字节", run: tuiInflate, compressed: true},
+}
+
+// tuiJWTApplies validates >4 KiB JWTs without decoding the entire payload, so
+// enterprise tokens with large claim sets still highlight as decodable.
+func tuiJWTApplies(in []byte) bool {
+	trimmed := bytes.TrimSpace(in)
+	firstDot := bytes.IndexByte(trimmed, '.')
+	if firstDot <= 0 || firstDot > tuiDecodeProbe {
+		return false
+	}
+	rest := trimmed[firstDot+1:]
+	secondDot := bytes.IndexByte(rest, '.')
+	var payload []byte
+	if secondDot >= 0 {
+		if bytes.IndexByte(rest[secondDot+1:], '.') >= 0 {
+			return false
+		}
+		payload = rest[:secondDot]
+	} else {
+		payload = rest
+	}
+	if len(payload) == 0 {
+		return false
+	}
+	headRaw, err := tuiBase64(trimmed[:firstDot])
+	if err != nil || !json.Valid(headRaw) {
+		return false
+	}
+	if len(payload) <= tuiDecodeProbe {
+		payloadRaw, err := tuiBase64(payload)
+		return err == nil && json.Valid(payloadRaw)
+	}
+	sample := payload[:tuiDecodeProbe]
+	clean := make([]byte, 0, len(sample))
+	for _, c := range sample {
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			clean = append(clean, c)
+		}
+	}
+	aligned := len(clean) - (len(clean) % 4)
+	if aligned == 0 {
+		return false
+	}
+	decoded, err := tuiBase64(clean[:aligned])
+	if err != nil {
+		return false
+	}
+	trimmedPayload := bytes.TrimLeft(decoded, " \t\r\n")
+	return len(trimmedPayload) > 0 && (trimmedPayload[0] == '{' || trimmedPayload[0] == '[')
 }
 
 // applies is the cheap check that marks decoders worth trying, as the web
-// page highlights them.
+// page highlights them. Inputs larger than tuiDecodeProbe are probed on a
+// 4 KiB aligned prefix so picker navigation stays responsive on multi-MiB data.
 func (d tuiDecodeKind) applies(in []byte) bool {
 	if d.compressed {
 		return len(in) > 1 && (in[0] == 0x1f && in[1] == 0x8b || in[0] == 0x78 && bytes.IndexByte([]byte{0x01, 0x5e, 0x9c, 0xda}, in[1]) >= 0)
 	}
-	out, err := d.run(in)
-	return err == nil && !bytes.Equal(out, in)
+	if len(in) == 0 {
+		return false
+	}
+	probe := in
+	if len(probe) > tuiDecodeProbe {
+		if d.key == "jwt" {
+			return tuiJWTApplies(in)
+		}
+		probe = trimUTF8Prefix(probe, tuiDecodeProbe)
+		switch d.key {
+		case "base64":
+			clean := make([]byte, 0, len(probe))
+			for _, c := range probe {
+				if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+					clean = append(clean, c)
+				}
+			}
+			aligned := len(clean) - (len(clean) % 4)
+			if aligned == 0 {
+				return false
+			}
+			probe = clean[:aligned]
+		case "hex":
+			if len(probe) > 0 && (probe[len(probe)-1] == '\\' || probe[len(probe)-1] == '%') {
+				probe = probe[:len(probe)-1]
+			}
+			clean := tuiHexNoise.ReplaceAllString(string(probe), "")
+			aligned := len(clean) - (len(clean) % 2)
+			if aligned == 0 {
+				return false
+			}
+			probe = []byte(clean[:aligned])
+		}
+	}
+	out, err := d.run(probe)
+	return err == nil && !bytes.Equal(out, probe)
 }
 
 func tuiLooksBinary(b []byte) bool {
 	if len(b) == 0 {
 		return false
+	}
+	if len(b) > tuiBinarySampleBytes {
+		b = trimUTF8Prefix(b, tuiBinarySampleBytes)
 	}
 	odd, total := 0, 0
 	for len(b) > 0 {
@@ -397,27 +511,73 @@ type tuiDecodeStep struct {
 	data  []byte
 }
 type tuiDecoder struct {
-	id, label string
-	source    int // index into the sources, -1 for manual input
-	input     string
-	steps     []tuiDecodeStep
-	hex       bool
-	err       string
-	picking   bool
-	pick      int
-	editor    *textinput.Model
+	id, label    string
+	source       int // index into the sources, -1 for manual input
+	input        string
+	steps        []tuiDecodeStep
+	hex          bool
+	err          string
+	picking      bool
+	pick         int
+	editor       *textinput.Model
+	appliesValid bool
+	appliesFlags []bool
+	appliesRuns  int
+	binaryValid  bool
+	binary       bool
 }
 
 // capturing reports a picker or text input that owns the keyboard.
 func (d *tuiDecoder) capturing() bool { return d.picking || d.editor != nil }
 func (d *tuiDecoder) last() []byte    { return d.steps[len(d.steps)-1].data }
+func (d *tuiDecoder) invalidateCache() {
+	d.appliesValid = false
+	d.binaryValid = false
+}
+func (d *tuiDecoder) cachedApplies() []bool {
+	if d.appliesValid && len(d.appliesFlags) == len(tuiDecoders) {
+		return d.appliesFlags
+	}
+	flags := make([]bool, len(tuiDecoders))
+	in := d.last()
+	for i, kind := range tuiDecoders {
+		flags[i] = kind.applies(in)
+	}
+	d.appliesFlags = flags
+	d.appliesValid = true
+	d.appliesRuns++
+	return flags
+}
+func (d *tuiDecoder) cachedBinary() bool {
+	if !d.binaryValid {
+		d.binary = tuiLooksBinary(d.last())
+		d.binaryValid = true
+	}
+	return d.binary
+}
+func (d *tuiDecoder) pushStep(label string, data []byte) {
+	d.steps = append(d.steps, tuiDecodeStep{label, data})
+	d.err = ""
+	d.invalidateCache()
+	d.hex = d.cachedBinary()
+}
+func (d *tuiDecoder) truncateSteps(n int) {
+	if n < 1 || n > len(d.steps) {
+		return
+	}
+	d.steps = d.steps[:n]
+	d.err = ""
+	d.invalidateCache()
+	d.hex = d.cachedBinary()
+}
 func (d *tuiDecoder) reset(label, value string, source int) {
 	if len(value) > tuiDecodeInput {
-		value = value[:tuiDecodeInput]
+		value = string(trimUTF8Prefix([]byte(value), tuiDecodeInput))
 	}
 	d.label, d.input, d.source = label, value, source
 	d.steps = []tuiDecodeStep{{"原文", []byte(value)}}
 	d.hex, d.err = false, ""
+	d.invalidateCache()
 }
 
 // currentDecoder starts on the first query parameter, or the URL, of the open record.
@@ -475,9 +635,7 @@ func (m *tuiModel) applyDecoder(kind tuiDecodeKind) {
 	case bytes.Equal(out, d.last()):
 		d.err = kind.label + "：解码后内容没有变化"
 	default:
-		d.steps = append(d.steps, tuiDecodeStep{kind.label, out})
-		d.err = ""
-		d.hex = tuiLooksBinary(out)
+		d.pushStep(kind.label, out)
 	}
 	m.updateContent()
 }
@@ -504,8 +662,8 @@ func (m *tuiModel) updateDecoderKey(key string) (tea.Cmd, bool) {
 		return nil, true
 	case "enter":
 		d.picking, d.pick, d.err = true, 0, ""
-		for i, kind := range tuiDecoders {
-			if kind.applies(d.last()) {
+		for i, ok := range d.cachedApplies() {
+			if ok {
 				d.pick = i
 				break
 			}
@@ -514,9 +672,7 @@ func (m *tuiModel) updateDecoderKey(key string) (tea.Cmd, bool) {
 		return nil, true
 	case "backspace", "u":
 		if len(d.steps) > 1 {
-			d.steps = d.steps[:len(d.steps)-1]
-			d.err = ""
-			d.hex = tuiLooksBinary(d.last())
+			d.truncateSteps(len(d.steps) - 1)
 			m.updateContent()
 		}
 		return nil, true
@@ -607,9 +763,10 @@ func (m tuiModel) decoderContent() string {
 	fmt.Fprintf(&b, "%s %s  %s\n", tuiMuted.Render("步骤"), strings.Join(chain, tuiMuted.Render(" → ")), tuiMuted.Render(tuiHints("Enter 选择解码方式 · Backspace 撤销 · X 十六进制")))
 	if d.picking {
 		b.WriteString("\n" + tuiAccent.Render("解码为") + tuiMuted.Render("  "+tuiHints("↑↓ 选择 · Enter 解码 · Esc 取消")+" · ✓ 表示当前结果可以这样解码") + "\n")
+		applies := d.cachedApplies()
 		for i, kind := range tuiDecoders {
 			mark := "  "
-			if kind.applies(d.last()) {
+			if applies[i] {
 				mark = tuiGood.Render("✓ ")
 			}
 			line := mark + tuiCell(kind.label, 20) + tuiMuted.Render(kind.title)
@@ -628,7 +785,7 @@ func (m tuiModel) decoderContent() string {
 	}
 	out := d.last()
 	b.WriteString("\n" + tuiBold.Render(title) + tuiMuted.Render(fmt.Sprintf(" · %s 字节", tuiCount(uint64(len(out))))))
-	if tuiLooksBinary(out) {
+	if d.cachedBinary() {
 		b.WriteString(tuiWarn.Render(" · 含二进制"))
 	}
 	if d.hex {
@@ -638,7 +795,16 @@ func (m tuiModel) decoderContent() string {
 	if d.hex {
 		b.WriteString(tuiHexDump(out))
 	} else {
-		b.WriteString(m.highlightBody(cleanTUIText(strings.ToValidUTF8(string(out), "�"))))
+		preview := out
+		truncated := false
+		if len(preview) > tuiDecodeTextPreview {
+			preview = trimUTF8Prefix(preview, tuiDecodeTextPreview)
+			truncated = true
+		}
+		b.WriteString(m.highlightBody(cleanTUIText(strings.ToValidUTF8(string(preview), "\uFFFD"))))
+		if truncated {
+			b.WriteString("\n" + tuiMuted.Render(fmt.Sprintf("… 共 %s 字节，仅显示前 256 KiB（Y 复制结果）", tuiCount(uint64(len(out))))))
+		}
 	}
 	b.WriteString("\n\n" + tuiMuted.Render("解码只在本地进行，不改动采集数据。Y 复制当前结果。"))
 	return b.String()

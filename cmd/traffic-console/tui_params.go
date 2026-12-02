@@ -23,6 +23,10 @@ func (m tuiModel) paramGroups() []tuiParamGroup {
 	if t == nil {
 		return nil
 	}
+	key := tuiParamsKey{detail: t, id: t.ID, url: t.URL, reqLen: len(t.Request)}
+	if m.cache != nil && m.cache.paramsValid && m.cache.paramsKey == key {
+		return m.cache.params
+	}
 	groups := []tuiParamGroup{}
 	url, _, _ := strings.Cut(t.URL, "#")
 	if _, query, ok := strings.Cut(url, "?"); ok {
@@ -40,6 +44,12 @@ func (m tuiModel) paramGroups() []tuiParamGroup {
 		if pairs := tuiPairs(message.header("cookie"), tuiSemi); len(pairs) > 0 {
 			groups = append(groups, tuiParamGroup{"Cookie（原文）", "Cookie", pairs})
 		}
+	}
+	if m.cache != nil {
+		m.cache.params = groups
+		m.cache.paramsKey = key
+		m.cache.paramsValid = true
+		m.cache.paramsBuilds++
 	}
 	return groups
 }

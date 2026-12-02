@@ -74,6 +74,7 @@ const state = {
   detail: null,
   detailError: '',
   detailTab: 'request',
+  decoder: null,
   sidebarCollapsed: saved('sidebar-collapsed', '0') === '1',
   pretty: saved('pretty', '1') === '1',
   paused: false,
@@ -201,6 +202,42 @@ class ApiError extends Error {
   }
 }
 
+const inflight = Object.create(null);
+
+function isAbortError(error) {
+  return Boolean(error && error.name === 'AbortError');
+}
+
+function abortRequest(slot) {
+  const controller = inflight[slot];
+  if (controller) {
+    delete inflight[slot];
+    controller.abort();
+  }
+}
+
+function beginRequest(slot) {
+  abortRequest(slot);
+  if (typeof AbortController === 'undefined') return undefined;
+  const controller = new AbortController();
+  inflight[slot] = controller;
+  return controller.signal;
+}
+
+function finishRequest(slot, signal) {
+  if (signal && inflight[slot] && inflight[slot].signal === signal) {
+    delete inflight[slot];
+  }
+}
+
+function abortSessionRequests() {
+  for (const slot of ['rows', 'aux', 'detail', 'detailMeta']) abortRequest(slot);
+}
+
+function abortRuleRequests() {
+  for (const slot of ['ruleHits', 'ruleValidate', 'testPicks', 'ruleTest']) abortRequest(slot);
+}
+
 async function request(path, params, options = {}) {
   const url = new URL('api/' + path, location.origin + '/');
   for (const [key, value] of Object.entries(params || {})) {
@@ -209,7 +246,8 @@ async function request(path, params, options = {}) {
   let response;
   try {
     response = await fetch(url, { ...options, headers: { Authorization: 'Bearer ' + state.token, ...(options.body ? { 'Content-Type': 'application/json' } : {}) }, cache: 'no-store' });
-  } catch (_) {
+  } catch (error) {
+    if (isAbortError(error)) throw error;
     setOffline(true);
     throw new ApiError('无法连接分析服务', 0);
   }
@@ -228,8 +266,8 @@ async function request(path, params, options = {}) {
   return response;
 }
 
-const api = async (path, params) => (await request(path, params)).json();
-const mutate = async (path, method, data) => (await request(path, null, { method, body: JSON.stringify(data) })).json();
+const api = async (path, params, options) => (await request(path, params, options)).json();
+const mutate = async (path, method, data, options) => (await request(path, null, { ...options, method, body: JSON.stringify(data) })).json();
 
 function setOffline(value) {
   if (state.offline === value) return;
@@ -246,7 +284,7 @@ function renderBanner() {
 }
 
 function fail(error, prefix) {
-  if (error.status === 401 || error.status === 0) return;
+  if (isAbortError(error) || error.status === 401 || error.status === 0) return;
   state.error = (prefix ? prefix + '：' : '') + error.message;
   renderBanner();
 }
@@ -307,6 +345,11 @@ function showGate(message) {
   try {
     sessionStorage.removeItem('traffic-token');
   } catch (_) { /* nothing stored */ }
+  abortRequest('sessions');
+  if (typeof leaveRules === 'function') leaveRules(true);
+  else abortRuleRequests();
+  leaveSession();
+  state.sessions = [];
   state.token = '';
   state.error = message || '';
   state.warning = '';
@@ -316,10 +359,38 @@ function showGate(message) {
   $('gate-token').focus();
 }
 
-function leaveSession() {
-  Object.assign(state, { sid: null, selected: null, detail: null, listKey: '', warning: '', error: '', summaryAt: 0 });
-  state.seq++;
+function resetSessionData(sid) {
+  abortSessionRequests();
+  Object.assign(state, {
+    sid,
+    listKey: sid ? state.listKey : '',
+    page: 0,
+    rows: [],
+    rowsKey: '',
+    known: null,
+    count: 0,
+    baseCount: 0,
+    stats: null,
+    dir: '',
+    coverage: '',
+    summary: null,
+    recent: [],
+    timelines: {},
+    auxAt: 0,
+    summaryAt: 0,
+    warning: '',
+    error: '',
+    busy: false,
+  });
   closeDetail();
+}
+
+function leaveSession() {
+  resetSessionData(null);
+  state.seq++;
+  if ($('rows-body')) set($('rows-body'));
+  if ($('ov-timeline')) set($('ov-timeline'));
+  if ($('list-timeline')) set($('list-timeline'));
 }
 
 function route() {
@@ -341,6 +412,8 @@ function route() {
     schedule();
     return;
   }
+  if (typeof leaveRules === 'function') leaveRules(false);
+  else abortRuleRequests();
   const next = parseHash();
   if (!next) {
     leaveSession();
@@ -353,14 +426,15 @@ function route() {
   }
   if (next.sid !== state.sid) {
     $('session-analysis').close();
-    Object.assign(state, { sid: next.sid, stats: null, summary: null, recent: [], timelines: {}, dir: '', warning: '', error: '', auxAt: 0, summaryAt: 0 });
-    closeDetail();
+    resetSessionData(next.sid);
     renderBanner();
   }
   const listKey = `${next.sid}|${next.tab}|${JSON.stringify(next.filter)}`;
   const changed = listKey !== state.listKey;
   Object.assign(state, { tab: next.tab, filter: next.filter, listKey });
   if (changed) {
+    abortRequest('rows');
+    abortRequest('aux');
     Object.assign(state, { page: 0, rows: [], rowsKey: '', known: null, count: 0, baseCount: 0, auxAt: 0, summaryAt: 0 });
     state.seq++;
     state.busy = false;
@@ -448,9 +522,10 @@ function applyTheme() {
 // ---- sessions ----
 
 async function loadSessions(force) {
+  const signal = beginRequest('sessions');
   $('rescan').disabled = true;
   try {
-    const data = await api('sessions', force ? { rescan: 1 } : null);
+    const data = await api('sessions', force ? { rescan: 1 } : null, { signal });
     state.sessions = data.sessions || [];
     state.roots = data.roots || [];
     state.refreshMs = Math.max(500, data.refresh_ms || 1000);
@@ -463,10 +538,13 @@ async function loadSessions(force) {
     renderAnalysis();
     return true;
   } catch (error) {
+    if (isAbortError(error)) return false;
     if (!state.sid) fail(error, '扫描会话失败');
     return false;
   } finally {
-    $('rescan').disabled = false;
+    const active = signal && inflight.sessions && inflight.sessions.signal === signal;
+    finishRequest('sessions', signal);
+    if (!signal || active) $('rescan').disabled = false;
   }
 }
 
@@ -512,6 +590,7 @@ function apiFilter(filter) {
 // Historic pages are anchored to their first row so new traffic does not shift them.
 async function loadRows(anchored) {
   const seq = ++state.seq;
+  const signal = beginRequest('rows');
   const overview = state.tab === 'overview';
   const params = overview ? { alerts: 1, page: 0, limit: 8 } : { ...apiFilter(state.filter), page: state.page, alerts: state.tab === 'alerts' ? 1 : '' };
   if (!overview && anchored && state.page > 0 && state.rows.length) {
@@ -520,7 +599,7 @@ async function loadRows(anchored) {
   }
   state.busy = true;
   try {
-    const data = await api(`sessions/${state.sid}/requests`, params);
+    const data = await api(`sessions/${state.sid}/requests`, params, { signal });
     if (seq !== state.seq) return;
     Object.assign(state, { stats: data.stats, dir: data.dir, coverage: data.coverage_warning || '', warning: data.status_warning || '', error: '' });
     if (overview) {
@@ -537,8 +616,9 @@ async function loadRows(anchored) {
     renderChrome();
     renderBanner();
   } catch (error) {
-    if (seq === state.seq) fail(error, '刷新失败，显示的是上次结果');
+    if (!isAbortError(error) && seq === state.seq) fail(error, '刷新失败，显示的是上次结果');
   } finally {
+    finishRequest('rows', signal);
     if (seq === state.seq) state.busy = false;
   }
 }
@@ -547,12 +627,13 @@ async function loadRows(anchored) {
 async function loadAux() {
   const sid = state.sid;
   const key = state.listKey;
+  const signal = beginRequest('aux');
   const overview = state.tab === 'overview';
   const summaryDue = overview && Date.now() - state.summaryAt >= Math.max(15000, state.refreshMs * 10);
   state.auxAt = Date.now();
   const params = overview ? {} : { ...apiFilter(state.filter), alerts: state.tab === 'alerts' ? 1 : '' };
-  const jobs = [api(`sessions/${sid}/timeline`, params)];
-  if (summaryDue) jobs.push(api(`sessions/${sid}/summary`));
+  const jobs = [api(`sessions/${sid}/timeline`, params, { signal })];
+  if (summaryDue) jobs.push(api(`sessions/${sid}/summary`, null, { signal }));
   try {
     const [timeline, summary] = await Promise.all(jobs);
     if (sid !== state.sid || key !== state.listKey) return;
@@ -564,7 +645,9 @@ async function loadAux() {
     renderTimelines();
     if (overview) renderOverview();
   } catch (error) {
-    if (sid === state.sid) fail(error, '统计刷新失败');
+    if (!isAbortError(error) && sid === state.sid) fail(error, '统计刷新失败');
+  } finally {
+    finishRequest('aux', signal);
   }
 }
 
@@ -952,8 +1035,14 @@ function moveSelection(delta, absolute) {
 // ---- detail ----
 
 function closeDetail() {
+  abortRequest('detail');
+  abortRequest('detailMeta');
   state.selected = null;
   state.detail = null;
+  state.detailError = '';
+  state.decoder = null;
+  if (typeof detailSelection !== 'undefined') detailSelection = '';
+  if ($('detail-body')) set($('detail-body'));
   $('detail').hidden = $('splitter').hidden = true;
   $('split').classList.remove('open');
   $('tab-list').classList.remove('reading');
@@ -966,11 +1055,13 @@ function hideDetail() {
 
 async function showDetail(id, quiet) {
   if (!quiet) {
+    abortRequest('detailMeta');
     state.selected = id;
     state.detailError = '';
     state.detailTab = 'request';
     setDetailMetaExpanded(false);
     if (state.detail && state.detail.transaction.id !== id) state.detail = null;
+    if (state.decoder && state.decoder.id !== id) state.decoder = null;
     $('detail').hidden = $('splitter').hidden = false;
     $('split').classList.add('open');
     $('tab-list').classList.add('reading');
@@ -978,23 +1069,27 @@ async function showDetail(id, quiet) {
     syncRowSelection();
   }
   const sid = state.sid;
+  const signal = beginRequest('detail');
   try {
-    const data = await api(`sessions/${sid}/requests/${encodeURIComponent(id)}`);
+    const data = await api(`sessions/${sid}/requests/${encodeURIComponent(id)}`, null, { signal });
     if (state.selected !== id || state.sid !== sid) return;
     state.detail = data;
     renderDetail();
   } catch (error) {
-    if (state.selected !== id || state.sid !== sid || quiet) return;
+    if (isAbortError(error) || state.selected !== id || state.sid !== sid || quiet) return;
     state.detailError = error.status === 404 ? '这条记录已被保留期清理，无法再查看。' : error.message;
     renderDetail();
+  } finally {
+    finishRequest('detail', signal);
   }
 }
 
 // Pending requests only need a few fields; avoid downloading the full bodies on every tick.
 async function showDetailMeta(id) {
   const sid = state.sid;
+  const signal = beginRequest('detailMeta');
   try {
-    const data = await api(`sessions/${sid}/requests/${encodeURIComponent(id)}/meta`);
+    const data = await api(`sessions/${sid}/requests/${encodeURIComponent(id)}/meta`, null, { signal });
     if (state.selected !== id || state.sid !== sid) return;
     const t = state.detail && state.detail.transaction;
     if (!t) return;
@@ -1002,6 +1097,9 @@ async function showDetailMeta(id) {
       await showDetail(id, true);
     }
   } catch (_) { /* the next full refresh reports the error */ }
+  finally {
+    finishRequest('detailMeta', signal);
+  }
 }
 
 function splitHttp(text) {

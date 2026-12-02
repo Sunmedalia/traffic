@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -39,6 +40,29 @@ type tuiOverview struct {
 	Recent   []tuiRow
 }
 
+type tuiOverviewCacheEntry struct {
+	revision string
+	data     *tuiOverview
+}
+
+type tuiTimelineCacheKey struct {
+	dir        string
+	filter     tuiFilter
+	alertsOnly bool
+}
+
+type tuiTimelineCacheEntry struct {
+	revision string
+	data     *sessionTimeline
+}
+
+var (
+	tuiOverviewCacheMu sync.Mutex
+	tuiOverviewCache   = map[string]tuiOverviewCacheEntry{}
+	tuiTimelineCacheMu sync.Mutex
+	tuiTimelineCache   = map[tuiTimelineCacheKey]tuiTimelineCacheEntry{}
+)
+
 func loadTUIOverview(ctx context.Context, s *Store) (*tuiOverview, error) {
 	if s == nil {
 		return nil, fmt.Errorf("会话未打开")
@@ -50,6 +74,19 @@ func loadTUIOverview(ctx context.Context, s *Store) (*tuiOverview, error) {
 		}
 		defer fresh.db.Close()
 		s = fresh
+	}
+	finished := tuiSessionFinished(s.dir)
+	var revision string
+	if finished {
+		revision = summaryRevision(s)
+		if revision != "" {
+			tuiOverviewCacheMu.Lock()
+			entry, ok := tuiOverviewCache[s.dir]
+			tuiOverviewCacheMu.Unlock()
+			if ok && entry.revision == revision {
+				return entry.data, nil
+			}
+		}
 	}
 	var err error
 	result := &tuiOverview{}
@@ -64,6 +101,14 @@ func loadTUIOverview(ctx context.Context, s *Store) (*tuiOverview, error) {
 		return nil, err
 	}
 	result.Recent = recent.Rows
+	if finished && revision != "" {
+		tuiOverviewCacheMu.Lock()
+		if len(tuiOverviewCache) > 64 {
+			tuiOverviewCache = map[string]tuiOverviewCacheEntry{}
+		}
+		tuiOverviewCache[s.dir] = tuiOverviewCacheEntry{revision: revision, data: result}
+		tuiOverviewCacheMu.Unlock()
+	}
 	return result, nil
 }
 
@@ -79,8 +124,34 @@ func loadTUITimeline(ctx context.Context, s *Store, filter tuiFilter, alertsOnly
 		defer fresh.db.Close()
 		s = fresh
 	}
+	finished := tuiSessionFinished(s.dir)
+	var revision string
+	cacheKey := tuiTimelineCacheKey{dir: s.dir, filter: filter, alertsOnly: alertsOnly}
+	if finished {
+		revision = summaryRevision(s)
+		if revision != "" {
+			tuiTimelineCacheMu.Lock()
+			entry, ok := tuiTimelineCache[cacheKey]
+			tuiTimelineCacheMu.Unlock()
+			if ok && entry.revision == revision {
+				return entry.data, nil
+			}
+		}
+	}
 	timeline, err := querySessionTimelineWithCaps(ctx, s.db, filter, alertsOnly, s.caps)
-	return &timeline, err
+	if err != nil {
+		return nil, err
+	}
+	result := &timeline
+	if finished && revision != "" {
+		tuiTimelineCacheMu.Lock()
+		if len(tuiTimelineCache) > 64 {
+			tuiTimelineCache = map[tuiTimelineCacheKey]tuiTimelineCacheEntry{}
+		}
+		tuiTimelineCache[cacheKey] = tuiTimelineCacheEntry{revision: revision, data: result}
+		tuiTimelineCacheMu.Unlock()
+	}
+	return result, nil
 }
 
 // tuiOrdered keeps the named counts in display order and drops empty ones.

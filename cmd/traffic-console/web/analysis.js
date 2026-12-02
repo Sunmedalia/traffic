@@ -38,7 +38,7 @@ function renderJobCard(job) {
     job.state === 'succeeded' && report ? h('div', { class: 'job-stats' },
       h('div', {}, h('b', {}, number(report.transactions)), h('span', {}, '事务')),
       h('div', { class: report.alerts ? 'hot' : '' }, h('b', {}, number(report.alerts)), h('span', {}, '告警命中')),
-      h('div', {}, h('b', {}, number((report.rules || []).length)), h('span', {}, '规则'))) : null,
+      h('div', {}, h('b', {}, number(report.rule_count ?? (report.rules || []).length)), h('span', {}, '规则'))) : null,
     job.state === 'succeeded' && report && report.scan_skipped ? h('div', { class: 'rules-message' }, scanSkippedText(report.scan_skipped)) : null,
     job.state === 'failed' ? h('div', { class: 'rules-message error' }, job.error) : null,
     job.state === 'cancelled' ? h('div', { class: 'rules-message' }, '已停止，会话保留上次完整的分析结果。') : null);
