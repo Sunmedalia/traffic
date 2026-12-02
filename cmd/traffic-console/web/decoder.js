@@ -114,19 +114,44 @@ const MAX_DECODE_STEPS = 16;
 const MAX_DECODE_TEXT_PREVIEW = 256 << 10;
 const MAX_BINARY_SAMPLE = 65536;
 
+function jwtAppliesLarge(text) {
+  const trimmed = text.trim();
+  const firstDot = trimmed.indexOf('.');
+  if (firstDot <= 0 || firstDot > MAX_DECODE_PROBE) return false;
+  const secondDot = trimmed.indexOf('.', firstDot + 1);
+  if (secondDot >= 0 && trimmed.indexOf('.', secondDot + 1) >= 0) return false;
+  const payload = secondDot >= 0 ? trimmed.slice(firstDot + 1, secondDot) : trimmed.slice(firstDot + 1);
+  if (!payload) return false;
+  try {
+    JSON.parse(utf8Out.decode(base64Bytes(trimmed.slice(0, firstDot))));
+    if (payload.length <= MAX_DECODE_PROBE) {
+      JSON.parse(utf8Out.decode(base64Bytes(payload)));
+      return true;
+    }
+    const clean = payload.slice(0, MAX_DECODE_PROBE).replace(/\s+/g, '');
+    const aligned = clean.slice(0, clean.length - (clean.length % 4));
+    if (!aligned) return false;
+    const decoded = utf8Out.decode(base64Bytes(aligned)).trimStart();
+    return decoded.startsWith('{') || decoded.startsWith('[');
+  } catch (_) {
+    return false;
+  }
+}
+
 // Cheap synchronous check used to dim decoders that would fail or change nothing.
 function decoderApplies(decoder, bytes, text) {
   if (decoder.async) return (bytes[0] === 0x1f && bytes[1] === 0x8b) || (bytes[0] === 0x78 && [0x01, 0x5e, 0x9c, 0xda].includes(bytes[1]));
   let probeBytes = bytes;
   let probeText = text;
   if (bytes.length > MAX_DECODE_PROBE || text.length > MAX_DECODE_PROBE) {
+    if (decoder.key === 'jwt') return jwtAppliesLarge(text);
     probeText = text.slice(0, MAX_DECODE_PROBE);
     if (decoder.key === 'base64') {
       const clean = probeText.replace(/\s+/g, '');
       const aligned = clean.length - (clean.length % 4);
       probeText = aligned > 0 ? clean.slice(0, aligned) : '';
     } else if (decoder.key === 'hex') {
-      const clean = probeText.replace(/0x|\\x|%|[\s:,-]/gi, '');
+      const clean = probeText.replace(/[\\\%]$/, '').replace(/0x|\\x|%|[\s:,-]/gi, '');
       const aligned = clean.length - (clean.length % 2);
       probeText = aligned > 0 ? clean.slice(0, aligned) : '';
     }
@@ -238,6 +263,11 @@ function decoderOutput(d) {
   return utf8Out.decode(d.steps[d.steps.length - 1].bytes);
 }
 
+function stepBinary(step) {
+  if (step.binary == null) step.binary = looksBinary(step.bytes);
+  return step.binary;
+}
+
 function stepApplies(step, previewText) {
   if (!step.applies) {
     step.applies = DECODERS.map((item) => decoderApplies(item, step.bytes, previewText));
@@ -267,8 +297,7 @@ function renderDecoder(data, needles) {
     d.hex = false;
     renderDetail();
   });
-  if (last.binary == null) last.binary = looksBinary(last.bytes);
-  const binary = last.binary;
+  const binary = stepBinary(last);
   const applies = stepApplies(last, text);
   return h('div', { class: 'decoder' },
     h('div', { class: 'decoder-row' }, h('span', { class: 'muted' }, '来源'), sourceSelect,
@@ -276,12 +305,12 @@ function renderDecoder(data, needles) {
     input,
     h('div', { class: 'decoder-chain', 'aria-label': '解码步骤' }, d.steps.map((step, i) => [
       i ? h('span', { class: 'arrow' }, '→') : null,
-      h('button', { type: 'button', class: 'step', 'aria-current': i === d.steps.length - 1 ? 'step' : null, title: i === d.steps.length - 1 ? '当前结果' : '回到这一步', onclick: () => { d.steps = d.steps.slice(0, i + 1); d.error = ''; d.hex = looksBinary(d.steps[i].bytes); renderDetail(); } }, step.label)])),
+      h('button', { type: 'button', class: 'step', 'aria-current': i === d.steps.length - 1 ? 'step' : null, title: i === d.steps.length - 1 ? '当前结果' : '回到这一步', onclick: () => { d.steps = d.steps.slice(0, i + 1); d.error = ''; d.hex = stepBinary(d.steps[i]); renderDetail(); } }, step.label)])),
     h('div', { class: 'decoder-actions' },
       h('span', { class: 'muted' }, d.steps.length > 1 ? '继续解码：' : '解码为：'),
       DECODERS.map((item, idx) => h('button', { type: 'button', class: applies[idx] ? 'fits' : '', title: item.title, onclick: () => applyDecoder(item.key) }, item.label)),
       h('span', { class: 'spacer' }),
-      d.steps.length > 1 ? h('button', { type: 'button', class: 'ghost', title: '撤销最后一步', onclick: () => { d.steps.pop(); d.error = ''; d.hex = looksBinary(d.steps[d.steps.length - 1].bytes); renderDetail(); } }, '撤销') : null),
+      d.steps.length > 1 ? h('button', { type: 'button', class: 'ghost', title: '撤销最后一步', onclick: () => { d.steps.pop(); d.error = ''; d.hex = stepBinary(d.steps[d.steps.length - 1]); renderDetail(); } }, '撤销') : null),
     d.error ? h('div', { class: 'decoder-error' }, d.error) : null,
     h('div', { class: 'decoder-out-head' },
       h('h3', {}, d.steps.length > 1 ? `结果 · ${d.steps.length - 1} 步` : '原文'),

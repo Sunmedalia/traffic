@@ -235,6 +235,7 @@ func TestSessionBrowserUsesDiscoveryCache(t *testing.T) {
 	writer := tuiTestStore(t)
 	putTUITransaction(t, writer, Transaction{ID: "r1", Time: time.Now().UTC(), Method: "GET", URL: "/"})
 	b := &sessionBrowser{ctx: context.Background(), roots: []string{writer.dir}, refresh: time.Second, width: 100, height: 30}
+	defer b.closeSession()
 
 	msg1 := b.scan()().(sessionsFound)
 	b.Update(msg1)
@@ -279,7 +280,7 @@ func TestTUIDecoderProbeAlignmentCacheAndPreviewCap(t *testing.T) {
 		wrappedB64.Write(largeB64[i:end])
 		wrappedB64.WriteByte('\n')
 	}
-	var b64Kind, hexKind, urlKind tuiDecodeKind
+	var b64Kind, hexKind, urlKind, jwtKind tuiDecodeKind
 	for _, k := range tuiDecoders {
 		switch k.key {
 		case "base64":
@@ -288,14 +289,18 @@ func TestTUIDecoderProbeAlignmentCacheAndPreviewCap(t *testing.T) {
 			hexKind = k
 		case "url":
 			urlKind = k
+		case "jwt":
+			jwtKind = k
 		}
 	}
 	if !b64Kind.applies(wrappedB64.Bytes()) {
 		t.Fatal("base64 applies() failed on >4 KiB wrapped Base64")
 	}
-	// Construct >4 KiB \xHH input where index 4095 lands on a backslash.
-	largeHex := append([]byte("0x41"), bytes.Repeat([]byte(`\x42`), 1200)...)
-	largeHex = append([]byte(" "), largeHex...) // shift so a '\\' can sit at boundary
+	// Construct >4 KiB \xHH input where index 4095 lands exactly on a backslash.
+	largeHex := append([]byte("   "), bytes.Repeat([]byte(`\x42`), 1200)...)
+	if largeHex[tuiDecodeProbe-1] != '\\' {
+		t.Fatalf("expected backslash at probe boundary, got %q", largeHex[tuiDecodeProbe-1])
+	}
 	if !hexKind.applies(largeHex) {
 		t.Fatal("hex applies() failed on >4 KiB escaped hex")
 	}
@@ -303,8 +308,18 @@ func TestTUIDecoderProbeAlignmentCacheAndPreviewCap(t *testing.T) {
 	if !urlKind.applies(largeURL) {
 		t.Fatal("url applies() failed on >4 KiB percent-encoded string")
 	}
+	jwtHead := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	jwtPayload := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"alice","roles":"` + strings.Repeat("admin,", 900) + `"}`))
+	largeJWT := []byte(jwtHead + "." + jwtPayload + ".sig123456")
+	if len(largeJWT) <= tuiDecodeProbe || !jwtKind.applies(largeJWT) {
+		t.Fatalf("jwt applies() failed on >4 KiB JWT (len=%d)", len(largeJWT))
+	}
+	badLargeJWT := []byte(jwtHead + "." + jwtPayload + ".sig.extra")
+	if jwtKind.applies(badLargeJWT) {
+		t.Fatal("jwt applies() falsely matched 4-segment token")
+	}
 	largePlain := bytes.Repeat([]byte("plain text! "), 1000)
-	if b64Kind.applies(largePlain) || hexKind.applies(largePlain) || urlKind.applies(largePlain) {
+	if b64Kind.applies(largePlain) || hexKind.applies(largePlain) || urlKind.applies(largePlain) || jwtKind.applies(largePlain) {
 		t.Fatal("applies() falsely matched plain text")
 	}
 
@@ -416,6 +431,15 @@ func TestTUIViewCachesZonesParamGroupsAndTimelineColumns(t *testing.T) {
 	_ = m.zones()
 	if m.cache.zoneBuilds != 1 {
 		t.Fatalf("expected exactly 1 zone rebuild after state change, got zoneBuilds=%d", m.cache.zoneBuilds)
+	}
+	// Health level transitions (e.g. QueueDropped > 0) also invalidate zone cache.
+	m.flash = ""
+	_ = m.zones()
+	buildsBeforeHealth := m.cache.zoneBuilds
+	m.snapshot.Stats.QueueDropped = 1
+	_ = m.zones()
+	if m.cache.zoneBuilds != buildsBeforeHealth+1 {
+		t.Fatalf("expected zone rebuild when healthLevel changed: before=%d after=%d", buildsBeforeHealth, m.cache.zoneBuilds)
 	}
 
 	// Timeline drag caches column geometry so motion events do not rebuild zones.

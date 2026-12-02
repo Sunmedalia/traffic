@@ -234,6 +234,10 @@ function abortSessionRequests() {
   for (const slot of ['rows', 'aux', 'detail', 'detailMeta']) abortRequest(slot);
 }
 
+function abortRuleRequests() {
+  for (const slot of ['ruleHits', 'ruleValidate', 'testPicks', 'ruleTest']) abortRequest(slot);
+}
+
 async function request(path, params, options = {}) {
   const url = new URL('api/' + path, location.origin + '/');
   for (const [key, value] of Object.entries(params || {})) {
@@ -342,6 +346,8 @@ function showGate(message) {
     sessionStorage.removeItem('traffic-token');
   } catch (_) { /* nothing stored */ }
   abortRequest('sessions');
+  if (typeof leaveRules === 'function') leaveRules(true);
+  else abortRuleRequests();
   leaveSession();
   state.sessions = [];
   state.token = '';
@@ -406,6 +412,8 @@ function route() {
     schedule();
     return;
   }
+  if (typeof leaveRules === 'function') leaveRules(false);
+  else abortRuleRequests();
   const next = parseHash();
   if (!next) {
     leaveSession();

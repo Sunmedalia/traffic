@@ -548,6 +548,29 @@ function bindRules() {
   }
 }
 
+function leaveRules(clearState) {
+  abortRuleRequests();
+  clearTimeout(ruleUI.checking);
+  clearTimeout(testUI.picking);
+  ruleUI.checking = 0;
+  testUI.picking = 0;
+  ruleUI.checkSeq++;
+  ruleUI.hitsSeq++;
+  testUI.picksSeq++;
+  testUI.seq++;
+  testUI.running = false;
+  if (clearState) {
+    ruleUI.hits = null;
+    ruleUI.files = [];
+    ruleUI.builtins = [];
+    ruleUI.loaded = false;
+    ruleUI.parsed = null;
+    testUI.sample = null;
+    testUI.result = null;
+    testUI.error = '';
+  }
+}
+
 // A hash change that would leave unsaved rule edits asks first and otherwise restores the editor's URL.
 function guardRuleEdits() {
   if (!ruleUI.dirty || location.hash.split('?')[0] === ruleUI.hash) return true;

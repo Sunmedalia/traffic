@@ -266,6 +266,55 @@ var tuiDecoders = []tuiDecodeKind{
 	{key: "gzip", label: "Gzip / Deflate", title: "解压 gzip、zlib 或原始 deflate 字节", run: tuiInflate, compressed: true},
 }
 
+// tuiJWTApplies validates >4 KiB JWTs without decoding the entire payload, so
+// enterprise tokens with large claim sets still highlight as decodable.
+func tuiJWTApplies(in []byte) bool {
+	trimmed := bytes.TrimSpace(in)
+	firstDot := bytes.IndexByte(trimmed, '.')
+	if firstDot <= 0 || firstDot > tuiDecodeProbe {
+		return false
+	}
+	rest := trimmed[firstDot+1:]
+	secondDot := bytes.IndexByte(rest, '.')
+	var payload []byte
+	if secondDot >= 0 {
+		if bytes.IndexByte(rest[secondDot+1:], '.') >= 0 {
+			return false
+		}
+		payload = rest[:secondDot]
+	} else {
+		payload = rest
+	}
+	if len(payload) == 0 {
+		return false
+	}
+	headRaw, err := tuiBase64(trimmed[:firstDot])
+	if err != nil || !json.Valid(headRaw) {
+		return false
+	}
+	if len(payload) <= tuiDecodeProbe {
+		payloadRaw, err := tuiBase64(payload)
+		return err == nil && json.Valid(payloadRaw)
+	}
+	sample := payload[:tuiDecodeProbe]
+	clean := make([]byte, 0, len(sample))
+	for _, c := range sample {
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			clean = append(clean, c)
+		}
+	}
+	aligned := len(clean) - (len(clean) % 4)
+	if aligned == 0 {
+		return false
+	}
+	decoded, err := tuiBase64(clean[:aligned])
+	if err != nil {
+		return false
+	}
+	trimmedPayload := bytes.TrimLeft(decoded, " \t\r\n")
+	return len(trimmedPayload) > 0 && (trimmedPayload[0] == '{' || trimmedPayload[0] == '[')
+}
+
 // applies is the cheap check that marks decoders worth trying, as the web
 // page highlights them. Inputs larger than tuiDecodeProbe are probed on a
 // 4 KiB aligned prefix so picker navigation stays responsive on multi-MiB data.
@@ -278,6 +327,9 @@ func (d tuiDecodeKind) applies(in []byte) bool {
 	}
 	probe := in
 	if len(probe) > tuiDecodeProbe {
+		if d.key == "jwt" {
+			return tuiJWTApplies(in)
+		}
 		probe = trimUTF8Prefix(probe, tuiDecodeProbe)
 		switch d.key {
 		case "base64":

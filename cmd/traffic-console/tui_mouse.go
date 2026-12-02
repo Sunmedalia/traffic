@@ -247,6 +247,8 @@ type tuiZoneKey struct {
 	statsAlerts       uint64
 	statsPackets      uint64
 	statsDropped      uint64
+	healthLevel       int
+	hasDrill          bool
 	statusWarning     string
 	errorText         string
 	flash             string
@@ -288,6 +290,7 @@ func (m *tuiModel) zoneCacheKey() (tuiZoneKey, bool) {
 	if m.form != nil || m.export != nil || m.searchInput != nil || (m.decoder != nil && m.decoder.editor != nil) {
 		return tuiZoneKey{}, false
 	}
+	healthLevel, _ := m.tuiHealth()
 	key := tuiZoneKey{
 		width:             m.width,
 		height:            m.height,
@@ -334,6 +337,8 @@ func (m *tuiModel) zoneCacheKey() (tuiZoneKey, bool) {
 		statsAlerts:       m.snapshot.Stats.Alerts,
 		statsPackets:      m.snapshot.Stats.Packets,
 		statsDropped:      m.snapshot.Stats.Dropped,
+		healthLevel:       healthLevel,
+		hasDrill:          m.drill != nil,
 		statusWarning:     m.snapshot.StatusWarning,
 		errorText:         m.errorText,
 		flash:             m.flash,
