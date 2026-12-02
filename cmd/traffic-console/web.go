@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/Sunmedalia/traffic/internal/session"
+	"golang.org/x/sync/singleflight"
 )
 
 //go:embed web/index.html web/app.css web/*.js
@@ -218,6 +219,8 @@ type webServer struct {
 	summaries  map[string]summaryCacheEntry
 	timelineMu sync.Mutex
 	timelines  map[string]timelineCacheEntry
+	countsMu   sync.Mutex
+	counts     map[string]countCacheEntry
 	stores     *storeCache
 	exportSem  chan struct{}
 }
@@ -229,7 +232,13 @@ type timelineCacheEntry struct {
 	data     sessionTimeline
 }
 
+type countCacheEntry struct {
+	revision string
+	count    int
+}
+
 const webStoreCacheSize = 16
+const sourceSignatureCacheTTL = 250 * time.Millisecond
 
 type storeCacheKey struct {
 	dir      string
@@ -244,26 +253,66 @@ type cachedStore struct {
 	elem    *list.Element
 }
 
+type cachedSourceSig struct {
+	signature string
+	expires   time.Time
+}
+
 // storeCache maintains a bounded LRU cache of read-only *Store instances keyed
 // by (dir, revision). Reference counts keep evicted stores open until in-flight
-// requests finish using them.
+// requests finish using them. Cold opens are deduplicated via singleflight.
 type storeCache struct {
-	mu      sync.Mutex
-	max     int
-	closed  bool
-	lru     *list.List
-	entries map[storeCacheKey]*cachedStore
+	mu        sync.Mutex
+	max       int
+	closed    bool
+	lru       *list.List
+	entries   map[storeCacheKey]*cachedStore
+	sigMu     sync.Mutex
+	sigs      map[string]cachedSourceSig
+	openGroup singleflight.Group
 }
 
 func newStoreCache(max int) *storeCache {
 	if max < 1 {
 		max = 1
 	}
-	return &storeCache{max: max, lru: list.New(), entries: map[storeCacheKey]*cachedStore{}}
+	return &storeCache{max: max, lru: list.New(), entries: map[storeCacheKey]*cachedStore{}, sigs: map[string]cachedSourceSig{}}
 }
 
-func storeRevision(dir string) string {
-	signature, err := sourceSignature(dir)
+func (c *storeCache) invalidateDir(dir string) {
+	c.sigMu.Lock()
+	delete(c.sigs, dir)
+	c.sigMu.Unlock()
+}
+
+func (c *storeCache) cachedSignature(dir string) (string, error) {
+	// Only raw sessions walk/stat potentially hundreds of PCAP files; legacy
+	// v1 sessions stat at most two files and can check live every time.
+	if !rawSession(dir) {
+		return sourceSignature(dir)
+	}
+	now := time.Now()
+	c.sigMu.Lock()
+	if entry, ok := c.sigs[dir]; ok && now.Before(entry.expires) {
+		c.sigMu.Unlock()
+		return entry.signature, nil
+	}
+	c.sigMu.Unlock()
+	sig, err := sourceSignature(dir)
+	if err != nil {
+		return "", err
+	}
+	c.sigMu.Lock()
+	if len(c.sigs) > 64 {
+		c.sigs = map[string]cachedSourceSig{}
+	}
+	c.sigs[dir] = cachedSourceSig{signature: sig, expires: time.Now().Add(sourceSignatureCacheTTL)}
+	c.sigMu.Unlock()
+	return sig, nil
+}
+
+func storeRevisionWithSig(dir string, sigFn func(string) (string, error)) string {
+	signature, err := sigFn(dir)
 	if err != nil {
 		return ""
 	}
@@ -288,8 +337,12 @@ func storeRevision(dir string) string {
 	return b.String()
 }
 
+func storeRevision(dir string) string {
+	return storeRevisionWithSig(dir, sourceSignature)
+}
+
 func (c *storeCache) acquire(dir string) (*Store, func(), error) {
-	revision := storeRevision(dir)
+	revision := storeRevisionWithSig(dir, c.cachedSignature)
 	if revision == "" {
 		c.mu.Lock()
 		closed := c.closed
@@ -319,53 +372,87 @@ func (c *storeCache) acquire(dir string) (*Store, func(), error) {
 	}
 	c.mu.Unlock()
 
-	s, err := openStore(dir)
+	_, err, _ := c.openGroup.Do(key.dir+"\x00"+key.revision, func() (any, error) {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, errors.New("服务正在停止")
+		}
+		if _, ok := c.entries[key]; ok {
+			c.mu.Unlock()
+			return nil, nil
+		}
+		c.mu.Unlock()
+
+		s, openErr := openStore(dir)
+		if openErr != nil {
+			return nil, openErr
+		}
+		var toClose []*sql.DB
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			s.db.Close()
+			return nil, errors.New("服务正在停止")
+		}
+		if _, ok := c.entries[key]; ok {
+			c.mu.Unlock()
+			s.db.Close()
+			return nil, nil
+		}
+		for existingKey, existing := range c.entries {
+			if existingKey.dir == dir {
+				c.lru.Remove(existing.elem)
+				delete(c.entries, existingKey)
+				existing.evicted = true
+				if existing.refs == 0 {
+					toClose = append(toClose, existing.store.db)
+				}
+			}
+		}
+		entry := &cachedStore{key: key, store: s, refs: 0}
+		entry.elem = c.lru.PushFront(entry)
+		c.entries[key] = entry
+		for c.lru.Len() > c.max {
+			back := c.lru.Back()
+			victim := back.Value.(*cachedStore)
+			c.lru.Remove(back)
+			delete(c.entries, victim.key)
+			victim.evicted = true
+			if victim.refs == 0 {
+				toClose = append(toClose, victim.store.db)
+			}
+		}
+		c.mu.Unlock()
+		for _, db := range toClose {
+			db.Close()
+		}
+		return nil, nil
+	})
 	if err != nil {
 		return nil, nil, err
 	}
 
-	var toClose []*sql.DB
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		s.db.Close()
 		return nil, nil, errors.New("服务正在停止")
 	}
-	if existing, ok := c.entries[key]; ok {
-		c.lru.MoveToFront(existing.elem)
-		existing.refs++
+	if entry, ok := c.entries[key]; ok {
+		c.lru.MoveToFront(entry.elem)
+		entry.refs++
 		c.mu.Unlock()
-		s.db.Close()
-		return existing.store, c.releaseOnce(existing), nil
-	}
-	for existingKey, existing := range c.entries {
-		if existingKey.dir == dir {
-			c.lru.Remove(existing.elem)
-			delete(c.entries, existingKey)
-			existing.evicted = true
-			if existing.refs == 0 {
-				toClose = append(toClose, existing.store.db)
-			}
-		}
-	}
-	entry := &cachedStore{key: key, store: s, refs: 1}
-	entry.elem = c.lru.PushFront(entry)
-	c.entries[key] = entry
-	for c.lru.Len() > c.max {
-		back := c.lru.Back()
-		victim := back.Value.(*cachedStore)
-		c.lru.Remove(back)
-		delete(c.entries, victim.key)
-		victim.evicted = true
-		if victim.refs == 0 {
-			toClose = append(toClose, victim.store.db)
-		}
+		return entry.store, c.releaseOnce(entry), nil
 	}
 	c.mu.Unlock()
-	for _, db := range toClose {
-		db.Close()
+
+	// Fallback if evicted between singleflight completion and lock acquisition.
+	s, err := openStore(dir)
+	if err != nil {
+		return nil, nil, err
 	}
-	return entry.store, c.releaseOnce(entry), nil
+	var once sync.Once
+	return s, func() { once.Do(func() { s.db.Close() }) }, nil
 }
 
 func (c *storeCache) releaseOnce(entry *cachedStore) func() {
@@ -443,7 +530,7 @@ var errWebSessionNotFound = errors.New("会话不存在，请重新扫描")
 
 func newWebServer(roots []string, token string, refresh time.Duration) *webServer {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &webServer{token: token, roots: roots, refresh: refresh, sessions: map[string]sessionEntry{}, discovery: newDiscoveryCache(), summaries: map[string]summaryCacheEntry{}, timelines: map[string]timelineCacheEntry{}, stores: newStoreCache(webStoreCacheSize), exportSem: make(chan struct{}, maxConcurrentExports), ctx: ctx, cancel: cancel}
+	return &webServer{token: token, roots: roots, refresh: refresh, sessions: map[string]sessionEntry{}, discovery: newDiscoveryCache(), summaries: map[string]summaryCacheEntry{}, timelines: map[string]timelineCacheEntry{}, counts: map[string]countCacheEntry{}, stores: newStoreCache(webStoreCacheSize), exportSem: make(chan struct{}, maxConcurrentExports), ctx: ctx, cancel: cancel}
 }
 
 func webSessionID(dir string) string {
@@ -678,17 +765,54 @@ func (w *webServer) handleRequests(rw http.ResponseWriter, r *http.Request) {
 	if page > 0 && get("anchor_id") != "" {
 		anchor = &tuiRow{ID: get("anchor_id"), Time: get("anchor_time")}
 	}
+	opts := snapshotOptions{
+		pageSize:   limit,
+		skipNewer:  true,
+		beforeTime: get("before_time"),
+		beforeID:   get("before_id"),
+	}
 	s, release := w.sessionStore(rw, r)
 	if s == nil {
 		return
 	}
 	defer release()
+	alertsOnly := get("alerts") == "1"
+	status, _ := readTUIStatus(s.dir)
+	finished := status.State != "" && status.State != "running" && status.State != "starting" && status.State != "stale"
+	var countKey, revision string
+	if finished {
+		revision = summaryRevision(s)
+		if revision != "" {
+			q := r.URL.Query()
+			q.Del("page")
+			q.Del("limit")
+			q.Del("anchor_id")
+			q.Del("anchor_time")
+			q.Del("before_time")
+			q.Del("before_id")
+			countKey = s.dir + "|" + q.Encode()
+			w.countsMu.Lock()
+			if entry, ok := w.counts[countKey]; ok && entry.revision == revision {
+				opts.hasKnownCount = true
+				opts.knownCount = entry.count
+			}
+			w.countsMu.Unlock()
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	snapshot, err := loadTUISnapshot(ctx, s, filter, get("alerts") == "1", page, "", anchor, limit)
+	snapshot, err := loadTUISnapshotOptions(ctx, s, filter, alertsOnly, page, "", nil, anchor, opts)
 	if err != nil {
 		webError(rw, http.StatusInternalServerError, err)
 		return
+	}
+	if finished && revision != "" && !opts.hasKnownCount && countKey != "" {
+		w.countsMu.Lock()
+		if len(w.counts) > 256 {
+			w.counts = map[string]countCacheEntry{}
+		}
+		w.counts[countKey] = countCacheEntry{revision: revision, count: snapshot.Count}
+		w.countsMu.Unlock()
 	}
 	rows := make([]webRow, 0, len(snapshot.Rows))
 	for _, row := range snapshot.Rows {
@@ -839,7 +963,7 @@ func runWeb(dir, root, rulesDir, listen string, allowRemote bool, refresh time.D
 	roots := sessionRoots(root)
 	if dir != "" {
 		roots = []string{sessionPath(dir)}
-		s, err := openStore(roots[0])
+		s, err := openStoreSingle(roots[0])
 		if err != nil {
 			return fmt.Errorf("无法打开会话: %w", err)
 		}

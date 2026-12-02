@@ -58,33 +58,55 @@
 ## P1：高收益性能优化
 
 ### P1-1. 采集端热路径与背压（`cmd/traffic`）
-- [ ] **解除 `eventRecorder.mu` 持锁同步写 `gaps.jsonl`**：`cmd/traffic/recorder.go:178`、`cmd/traffic/evidence_writer.go:393-576`、`cmd/traffic/integrity.go:51-57`
-- [ ] **修复 `evidenceWriter.run()` 额度延迟释放导致的 strict 误停与 drop 100ms 丢弃空窗**：`cmd/traffic/evidence_writer.go:345, 439, 658-709`
-- [ ] **Unix `libpcap` 改用 `ZeroCopyReadPacketData()` + 池化批处理**：`cmd/traffic/packets.go:421`、`cmd/traffic/pcap_live.go:12-17`
-- [ ] **Linux Preload 消除每事件 `/proc/<pid>/stat`、`SetReadDeadline`、`ParseSocketControlMessage` 分配与全局 `Store.mu` 锁**：`cmd/traffic/preload_linux.go:245-368`
-- [ ] **Windows IIS 探针缓存 Frida 目标身份，消除 3× `json.Unmarshal` 与 2× base64 解码**：`cmd/traffic/iis_windows.go:161-279`
-- [ ] **`eventRecorder` `drop` 模式跳过无拥塞双锁 + `marshalRawEventLine` 单次构建**：`cmd/traffic/recorder.go:68-74, 151-222`
-- [ ] **降低 `services.go` 全量 `/proc/net/tcp` 与 FD 扫描频率、去掉 `kernelScopeFile` 5 Hz 空轮询、缓存 `groupFor` 与 Windows `iphlpapi.dll`/Frida 检查**：`cmd/traffic/services.go:108-479`、`cmd/traffic/kernel_scope.go:142`、`cmd/traffic/services_windows.go:67-143`、`cmd/traffic/preflight.go:223`
-- [ ] **按 `--collector-memory-mib` 与核数动态缩放 eCapture `--mapsize` 及全部内部队列/PCAP 缓冲**（避免 16–32 核主机在 256 MiB cgroup 中 OOM），修复 WinDivert 部分丢弃时 512 KiB slab 钉住问题：`cmd/traffic/tls.go:183`、`cmd/traffic/windivert_batch.go:111`、`cmd/traffic/config.go:40-46`
-- [ ] **用原子写入字节计数替代每秒 `filepath.Walk` 磁盘预算检查**，计入在途队列字节防止高吞吐穿透 `--disk-limit-mib`：`cmd/traffic/main.go:501, 673-706`
+- [x] **解除 `eventRecorder.mu` 持锁同步写 `gaps.jsonl`**：`cmd/traffic/recorder.go`、`cmd/traffic/evidence_writer.go`
+  - 修复：拆分 `*NoEmit` 返回 `evidenceNotice`，所有 `store.gap`/`store.fail` 移至 `r.mu.Unlock()` 后执行。
+- [x] **修复 `evidenceWriter.run()` 额度延迟释放导致的 strict 误停与 drop 100ms 丢弃空窗**：`cmd/traffic/evidence_writer.go`
+  - 修复：增加 `wakeFlush` 通知与半预算/半槽位主动 flush；已加 `TestEvidenceWriterWakeFlushReleasesBudgetWithoutStall`。
+- [x] **Unix `libpcap` 改用 `ZeroCopyReadPacketData()` + 池化批处理**：`cmd/traffic/packets.go`、`cmd/traffic/pcap_live.go`
+  - 修复：`captureInterface` 对实现 `zeroCopyPacketHandle` 的句柄走 `ZeroCopyReadPacketData()` + `writeCopy`，先查队列预算再打包写入 256 KiB FIFO slab；已加 `TestPacketWriterZeroCopySlabCopiesBeforeCallerMutation`。
+- [x] **Linux Preload 消除每事件 `/proc/<pid>/stat`、`SetReadDeadline`、`ParseSocketControlMessage` 分配与全局 `Store.mu` 锁**：`cmd/traffic/preload_linux.go`、`cmd/traffic/model.go`
+  - 修复：单 cmsg 原地解析 `SCM_CREDENTIALS`、5 秒 PID 身份缓存、移除每包 `SetReadDeadline`（取消时直接唤醒）、`activeTLS` 守卫与原子 `tlsDropped`。
+- [x] **Windows IIS 探针缓存 Frida 目标身份，消除 3× `json.Unmarshal` 与 2× base64 解码**：`cmd/traffic/iis_windows.go`
+  - 修复：先反序列化轻量路由头再按后端解码主体，全 Windows Frida 探针复用一次性的 `identityVerified` 校验。
+- [x] **`eventRecorder` `drop` 模式跳过无拥塞双锁 + `marshalRawEventLine` 单次构建**：`cmd/traffic/recorder.go`、`cmd/traffic/evidence_writer.go`
+  - 修复：`hasFastHeadroom` 原子快速路径跳过双锁 preflight，`marshalRawEventLine` 复用 `sync.Pool` 缓冲单次 JSON 编码；已加 `TestEventRecorderDropFastPathAndUnlockedNotice`。
+- [x] **降低 `services.go` 全量 `/proc/net/tcp` 与 FD 扫描频率、去掉 `kernelScopeFile` 5 Hz 空轮询、缓存 `groupFor` 与 Windows `iphlpapi.dll`/Frida 检查**：`cmd/traffic/services.go`、`cmd/traffic/kernel_scope.go`、`cmd/traffic/services_windows.go`、`cmd/traffic/preflight.go`、`cmd/traffic/tls.go`
+  - 修复：`refresh()` 缓存每 PID `groupFor`、`os.ReadDir` 替代 `filepath.Glob` 扫 `/proc/<pid>/fd`、`kernelScopeFile` 降频至 1s + 事件触发、提升 `iphlpapi.dll` 至包级并缓存 `applicationHost.config` 解析结果、Frida 版本检查缓存 30s、eCapture 缓存 `lastLocalEndpoint`（Linux 已结合上游 `sock_diag` 监听表）。
+- [x] **按 `--collector-memory-mib` 与核数动态缩放 eCapture `--mapsize` 及全部内部队列/PCAP 缓冲**（避免 16–32 核主机在 256 MiB cgroup 中 OOM），修复 WinDivert 部分丢弃时 512 KiB slab 钉住问题：`cmd/traffic/tls.go`、`cmd/traffic/packets.go`、`cmd/traffic/windivert_batch.go`、`cmd/traffic/evidence_writer.go`
+  - 修复：新增 `ecaptureMapSizePages(memoryMiB, cpus)`、`packetWriteBudgetBytes()`、`winDivertBatchBudget()`、`scaledGlobalEvidenceDataBudget()`，并将 `<=4096B` 包拷贝进 FIFO slab 避免钉住整块 WinDivert 批 slab；已加 `TestMemoryAndMapSizeScaling`。
+- [x] **用原子写入字节计数替代每秒 `filepath.Walk` 磁盘预算检查**，计入在途队列字节防止高吞吐穿透 `--disk-limit-mib`：`cmd/traffic/main.go`、`cmd/traffic/evidence_file.go`、`cmd/traffic/model.go`
+  - 修复：`trackedEvidenceFile` 原子累加 `evidenceWrittenBytes`，`checkDiskFast` 合并在途 `packetQueuePendingBytes` + `rawEvidencePending` 实时拦截并每 10 秒 `Walk` 校对；已加 `TestCheckDiskFastUsesAtomicCountersAndInFlightBytes`。
 
 ### P1-2. 离线还原引擎（`internal/replay` + `internal/packetio`）
-- [ ] **`http.go` 用 `io.Copy(io.Discard, ...)` 替代丢弃式 `io.ReadAll`**：`internal/replay/http.go:129, 230`
-- [ ] **消除 TLS `data` 事件 $O(E \times C)$ 双重全表扫描与分片大消息/chunked $O(M^2)$ 重解析**：`internal/replay/build.go:296`、`internal/replay/tls_pending.go:81-85`、`internal/replay/tls_frames.go:184-268`
-- [ ] **将 SQLite 刷盘移出 `p.mu`/`c.mu`/`p.h2mu` 持锁区，将全局 `requestReady` 惊群改为按连接 waiter（支持取消）**：`internal/replay/http.go:301, 375-398`、`internal/replay/request_cache.go:90`、`internal/replay/http2.go:136`、`internal/replay/integrity.go:31-96`
-- [ ] **消除 HTTP/2（2–5×）与 IIS（3×）离线 SQLite 覆写放大**：`internal/replay/http2.go:438-443`、`internal/replay/iis.go:138-184`
-- [ ] **放大离线 `index_writer` 批次（64 -> 4096）并懒准备 `indexRead`/`indexUpdate`，存储失败立即取消 replay**：`internal/replay/index_writer.go:58-240`、`internal/replay/build.go:64-113`
-- [ ] **修复 `tls_frames.go` 与 `http2.go` 切片尾部钉住大 backing array（~1.2 GiB / 512 MiB 绕过预算）及 gzip + PCAPNG 未知块放大炸弹**：`internal/replay/tls_frames.go:215, 268`、`internal/replay/http2.go:218, 450`、`internal/packetio/pcap.go:33-39`、`internal/packetio/pcapng.go:161-179`
-- [ ] **PCAP 读路径 256 KiB 缓冲 + ZeroCopy、非 TCP 跳过二次解码、`ReadRequest` 去 `bytes.Clone`、`resolveClient` 避免排空 256 KiB 正文、TLS `DecodeRawEvent` 加速、SYN 泛洪优先淘汰未启动方向**：`internal/packetio/pcap.go`、`internal/replay/packet_decoder.go`、`internal/session/httpmsg.go`、`internal/replay/proxy.go`、`internal/replay/packets.go`
+- [x] **`http.go` 用 `io.Copy(io.Discard, ...)` 替代丢弃式 `io.ReadAll`**：`internal/replay/http.go`（已在主干合入并核验）。
+- [x] **消除 TLS `data` 事件 $O(E \times C)$ 双重全表扫描与分片大消息/chunked $O(M^2)$ 重解析**：`internal/replay/build.go`、`internal/replay/tls_pending.go`、`internal/replay/tls_frames.go`
+  - 修复：按事件单调时间 1s 节流非强制 `expire()`、删除 `tls_pending.go` 冗余全表扫描、`knownHTTPFrameLength` 缓存超限 `Content-Length` 直入 `drains`、复用 `borrowHTTPReader` 并修复 `'['` 噪声泄漏 `f.touched`。
+- [x] **将 SQLite 刷盘移出 `p.mu`/`c.mu`/`p.h2mu` 持锁区，将全局 `requestReady` 惊群改为按连接 waiter（支持取消）**：`internal/replay/http.go`、`internal/replay/request_cache.go`、`internal/replay/http2.go`、`internal/replay/integrity.go`
+  - 修复：`requestCache` 引入 `spilling` 等待槽实现锁外刷盘，`invalidate`/`finish`/`loseHTTP1PairingLocked` 与 HTTP/2 全部锁外落库；按连接 `requestWaiters` 替代全局广播并响应 `ctx.Done()`；已加 `TestResponseRequestCancelsImmediatelyAndCleansWaiter`。
+- [x] **消除 HTTP/2（2–5×）与 IIS（3×）离线 SQLite 覆写放大**：`internal/replay/http2.go`、`internal/replay/iis.go`
+  - 修复：HTTP/2 仅在请求与响应均结束（或流重置/关闭/结束）时落库一次，IIS 仅在 `response-end`/淘汰/`finish()` 时落库一次；已加 `TestHTTP2AndIISPersistOncePerCompleteTransaction`。
+- [x] **放大离线 `index_writer` 批次（64 -> 4096）并懒准备 `indexRead`/`indexUpdate`，存储失败立即取消 replay**：`internal/replay/index_writer.go`、`internal/replay/build.go`、`internal/replay/model.go`
+  - 修复：批次上限提至 4096 笔 / 16 MiB / 2s，仅预准备 `indexInsert` 并按需懒准备 `indexRead`/`indexUpdate`，`s.fail(err)` 立即取消 `buildCtx`。
+- [x] **修复 `tls_frames.go` 与 `http2.go` 切片尾部钉住大 backing array（~1.2 GiB / 512 MiB 绕过预算）及 gzip + PCAPNG 未知块放大炸弹**：`internal/replay/tls_frames.go`、`internal/replay/http2.go`、`internal/packetio/pcap.go`、`internal/packetio/pcapng.go`
+  - 修复：残余切片满足 `cap > max(4096, 4*len)` 时自动克隆压紧，`packetio` 增加 gzip 解压字节上限与连续非包块上限（10000）；已加 `TestTLSFramesOversizedDrainCompactionAndNoiseLeak`、`TestGzipDecompressionLimit`、`TestPCAPNGConsecutiveNonPacketBlockLimit`。
+- [x] **PCAP 读路径 256 KiB 缓冲 + ZeroCopy、非 TCP 跳过二次解码、`ReadRequest` 去 `bytes.Clone`、`resolveClient` 避免排空 256 KiB 正文、SYN 泛洪保护**：`internal/packetio/pcap.go`、`internal/replay/packet_decoder.go`、`internal/session/httpmsg.go`、`internal/replay/proxy.go`、`internal/replay/packets.go`
+  - 修复：`packetio.NewReader` 改用 256 KiB 缓冲并提供 `ZeroCopyReadPacketData()`，非隧道 UDP/ARP/ICMP 三态零分配快退、`ReadRequest` 池化读缓冲并去除 `bytes.Clone`、`resolveClient` 仅解析头部、`streamFactory` 保留顶层 1/8 方向槽给带载荷流并防护非单调时间戳；已加 `TestPacketDecoderNonTCPFastPathZeroAllocs`、`TestZeroCopyReadPacketDataMatchesOwned`。
 
 ### P1-3. 存储、规则引擎与 SQLite 查询（`cmd/traffic-console`）
-- [ ] **拆分只读重建库 `reconstruction-*.sqlite` 与薄分析库 `analysis-*.sqlite`，并对 `request_raw`/`response_raw` 做按需压缩**（消除改规则复制 4 GiB BLOB 及 2–3× 磁盘占用），Engine 7 停止写入死表 `results`：`cmd/traffic-console/analyze.go:355, 511-585`、`internal/replay/index_writer.go:20, 122`
-- [ ] **CLI `requests`/`events` 查询下推到 `entries`**，避免 base64 编解码后丢弃正文：`cmd/traffic-console/main.go:268-315`
-- [ ] **`entries` 增加 `client_host`/`is_static`、覆盖索引与归一化 `entry_alerts` 表，构建末执行 `ANALYZE`**；为 `loadTUISummary` Query 4 补 `AND entries.severity=3`；支持 `-tags fts5` trigram 关键词索引与键集分页替代 `OFFSET`：`cmd/traffic-console/entries.go`、`cmd/traffic-console/tui_store.go`、`cmd/traffic-console/web_summary.go`
-- [ ] **只读连接配置 `temp_store=MEMORY`/`cache_size`/`mmap_size`，单线程调用方使用 `conns=1`，缓存 `storeRevision` 与单飞 `storeCache.acquire`**：`internal/index/connector.go:23-73`、`cmd/traffic-console/store.go`、`cmd/traffic-console/web.go:265-369`
-- [ ] **修复 `CMD-001`（`5*7=35 > 32`）与 `XSS-001` 预筛选退化、`decodePercent` 零分配懒扫描、`SCAN-001` 改用 `uint64` 路径哈希+侵入式堆避免钉住长 query 与全堆重建**：`cmd/traffic-console/rule_prefilter.go:198, 250`、`cmd/traffic-console/rules.go:399-618`
-- [ ] **导出消除重复开库、3× base64 往返与逐包 `gopacket.NewPacket` 分配，PCAP 段改二分查找 + 越界提前 `break`**：`cmd/traffic-console/export.go:78-115, 254-304, 426-468`
-- [ ] **清理崩溃遗留 `.analysis-build-*.sqlite`（文件锁探测替代 24h 滞留）及目录 `fsync`**：`cmd/traffic-console/analysis_publish.go:129-275`
+- [x] **拆分只读重建库 `reconstruction-*.sqlite` 与薄分析库 `analysis-*.sqlite`，并对 `request_raw`/`response_raw` 做按需压缩**（消除改规则复制 4 GiB BLOB 及 2–3× 磁盘占用），Engine 9 停止在重建会话写入死表 `results`：`internal/index/blob.go`、`internal/replay/index_writer.go`、`cmd/traffic-console/analyze.go`、`cmd/traffic-console/raw_session.go`、`cmd/traffic-console/analysis_publish.go`
+  - 修复：升级 `analysisEngineVersion = 9`，引入 1 字节标签无损 raw/DEFLATE 压缩（`flate1`）与独立不可变 `reconstruction-*.sqlite`，改规则零拷贝复用且兼容旧 Engine 4–8 库；已加 `TestCompressAndDecompressBlobRoundTrip`、`TestEngine7SingleFileBlobGenerationRemainsReadable`。
+- [x] **CLI `requests`/`events` 查询下推到 `entries`**，避免 base64 编解码后丢弃正文：`cmd/traffic-console/main.go`
+  - 修复：将时间/客户端/服务/告警/级别/规则与 `LIMIT` 下推到 `entries`，仅关联读取 `requests.data` 元数据；已加 `TestCLIRequestsAndEventsPushdown`。
+- [x] **`entries` 增加 `client_host`/`is_static`、覆盖索引与归一化 `entry_alerts` 表，构建末执行 `ANALYZE`**；为 `loadTUISummary` Query 4 补 `AND entries.severity=3`；修复 `handleRuleHits` `max(severity)` 字典序 bug；合并 `querySessionSummary` 状态码分布扫描；支持 `-tags fts5` trigram 关键词索引与键集分页替代 `OFFSET`：`cmd/traffic-console/entries.go`、`cmd/traffic-console/tui_store.go`、`cmd/traffic-console/web_summary.go`、`cmd/traffic-console/web_rule_tools.go`、`cmd/traffic-console/web.go`
+  - 修复：新增 `client_host`/`is_static`、`entries_time(time,id,alert,severity,status)` 与 `entries_alert_time(time,id,alert,severity)` 覆盖索引、`entries_client_host_time` 索引、`entry_alerts` 归一化表、`ANALYZE`、`instr(url,'?')>0` 前置门控、`traffic_url_decode` 单次计算、Web `before_time`/`before_id` 键集分页与完成态 `COUNT(*)` 缓存；已加 `TestRuleHitsMaxSeverityRankNotLexicographical`、`TestKeysetPaginationBeforeCursor`、`TestFTS5TrigramIndexWhenCompiled`。
+- [x] **只读连接配置 `temp_store=MEMORY`/`cache_size`/`mmap_size`/`query_only`，单线程调用方使用 `conns=1`，缓存 `storeRevision` 与单飞 `storeCache.acquire`**：`internal/index/connector.go`、`internal/index/driver.go`、`cmd/traffic-console/store.go`、`cmd/traffic-console/web.go`、`cmd/traffic-console/main.go`、`cmd/traffic-console/browser.go`、`cmd/traffic-console/tui*.go`
+  - 修复：修复 `OpenReader` `conns=0` 钳位、配置只读 PRAGMA、单线程入口改用 `openStoreSingle`、`storeCache` 接入 `singleflight.Group` 与 250ms 原始会话签名缓存、`URLDecode` 改零分配线性扫描器；已加 `TestOpenReaderAppliesReadOnlyPragmas`、`TestDecodePercentOnceZeroAllocAndMalformed`。
+- [x] **修复 `CMD-001`（`5*7=35 > 32`）预筛选退化、`decodePercent` 零分配懒扫描、内容去重 `views`、`SCAN-001` 改用 128 位路径哈希+侵入式堆避免钉住长 query 与全堆重建**：`cmd/traffic-console/rule_prefilter.go`、`cmd/traffic-console/rules.go`、`cmd/traffic-console/analyze.go`
+  - 修复：`prefilterSetLimit` 提升至 64 并为 `stringSet` 增 `firstBytes` 首字节快筛、`detectWithPlan` 改栈数组按字符串身份去重、重建会话直接 `json.Unmarshal` 元数据、`scanTracker` 改双 FNV-1a 路径哈希 + 侵入式 `heap.Fix` 并支持无端口 IP；已加 `TestCMD001PrefilterRejectsOrdinarySemicolonHeaders`、`TestScanTrackerPortlessIPAndExactIntrusiveHeap`。
+- [x] **导出消除重复开库、3× base64 往返与逐包 `gopacket.NewPacket` 分配，PCAP 段改二分查找 + 越界提前 `break`**：`cmd/traffic-console/export.go`
+  - 修复：`prepareEvidence` 复用当前代已打开 `Store`、`matchesConnectionFast` 零分配解析主流链路层与 IPv4/IPv6+TCP 4 元组、PCAP 段按组懒加载二分查找并用 `ZeroCopyReadPacketData()` + 越界提前退出；已加 `TestExportMatchesConnectionFastZeroAllocs`。
+- [x] **清理崩溃遗留 `.analysis-build-*.sqlite`（文件锁探测替代 24h 滞留）及目录 `fsync`**：`cmd/traffic-console/analysis_publish.go`、`cmd/traffic-console/syncdir_unix.go`、`cmd/traffic-console/syncdir_windows.go`
+  - 修复：为构建文件配排他 `.lock` 伴生锁使后续发布可立即回收崩溃残留构建（保留无锁旧构建 24h 宽限期），发布换名后 `syncDir` 刷目录并自动回收无引用的 `reconstruction-*.sqlite`；已加 `TestLockedBuildCleanedImmediatelyAfterCrashWhileActiveSurvives`。
 
 ### P1-4. TUI & Web 响应性能
 - [ ] **TUI 复用带 revision 校验的单 SQLite 连接**（消除每 1s tick/按键开关 5 连接）、跳过非列表页的 100 行查询、为概览/时间线增加完成态缓存与 `sessionBrowser` `discoveryCache`：`cmd/traffic-console/tui.go:235-265`、`cmd/traffic-console/tui_overview.go:42-84`、`cmd/traffic-console/browser.go:406`

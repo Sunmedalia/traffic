@@ -36,7 +36,19 @@ func (w *webServer) handleRuleHits(rw http.ResponseWriter, r *http.Request) {
 	defer release()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	rows, err := s.db.QueryContext(ctx, `SELECT COALESCE(json_extract(hit.value,'$.rule'),''),COALESCE(max(json_extract(hit.value,'$.severity')),''),count(DISTINCT entries.id),min(entries.time),max(entries.time) FROM entries, json_each(entries.alerts) hit WHERE entries.alert>0 GROUP BY 1 ORDER BY 3 DESC,1`)
+	var rows *sql.Rows
+	var err error
+	if s.caps.hasEntryAlerts {
+		rows, err = s.db.QueryContext(ctx, `SELECT rule,
+ CASE max(severity) WHEN 3 THEN 'high' WHEN 2 THEN 'medium' WHEN 1 THEN 'low' ELSE '' END,
+ count(DISTINCT entry_id),min(time),max(time)
+ FROM entry_alerts GROUP BY rule ORDER BY 3 DESC,1`)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `SELECT COALESCE(json_extract(a.value,'$.rule'),''),
+ CASE max(`+sqlSeverityRank+`) WHEN 3 THEN 'high' WHEN 2 THEN 'medium' WHEN 1 THEN 'low' ELSE '' END,
+ count(DISTINCT entries.id),min(entries.time),max(entries.time)
+ FROM entries, json_each(entries.alerts) a WHERE entries.alert>0 GROUP BY 1 ORDER BY 3 DESC,1`)
+	}
 	if err != nil {
 		webError(rw, http.StatusInternalServerError, err)
 		return

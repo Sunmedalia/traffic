@@ -47,8 +47,8 @@ func TestQuerySessionSummaryBoundsAndClientHosts(t *testing.T) {
 	}
 	for _, r := range rows {
 		if _, err := db.Exec(
-			`INSERT INTO entries(id,time,client,alert,severity,rule,alerts,method,host,url,status,service,incomplete,truncated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			r.id, now, r.client, r.alert, r.sev, "", r.alerts, "GET", "demo", "/", 200, "", 0, 0,
+			`INSERT INTO entries(id,time,client,alert,severity,rule,alerts,method,host,url,status,service,incomplete,truncated,client_host,is_static) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			r.id, now, r.client, r.alert, r.sev, "", r.alerts, "GET", "demo", "/", 200, "", 0, 0, stripClientPort(r.client), 0,
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -114,7 +114,7 @@ func TestScanUpdatesExistingPathAtCap(t *testing.T) {
 	if scanner.skipped.Paths != 0 {
 		t.Fatalf("existing path at cap was skipped: %+v", scanner.skipped)
 	}
-	if got := st.paths["/p/0"]; got.status != 404 || !got.when.Equal(later) {
+	if got := st.paths[hashScanPath("/p/0")]; got == nil || got.status != 404 || !got.when.Equal(later) {
 		t.Fatalf("existing path not updated: %+v", got)
 	}
 	if st.missing != 1 {
@@ -206,7 +206,7 @@ func TestRecordsSelectShortCircuitsEmptyAlerts(t *testing.T) {
 		if _, err := db.Exec(`INSERT INTO requests VALUES(?,?,?,?,?)`, r.id, "2026-11-25T00:00:00.000000000Z", "192.0.2.1:1", r.alert, r.data); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec(`INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, r.id, "2026-11-25T00:00:00.000000000Z", "192.0.2.1:1", 0, 0, "", r.alerts, "GET", "", "/", 200, "", 0, 0); err != nil {
+		if _, err := db.Exec(`INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, r.id, "2026-11-25T00:00:00.000000000Z", "192.0.2.1:1", 0, 0, "", r.alerts, "GET", "", "/", 200, "", 0, 0, "192.0.2.1", 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -315,7 +315,7 @@ func TestLoadTUISnapshotAndSummaryReuseOpenStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Format(indexTimeFormat)
-	if _, err := db.Exec(`INSERT INTO entries VALUES('a',?,'192.0.2.1:1',1,3,'SQLI-001','[{"rule":"SQLI-001","severity":"high","match":"union"}]','GET','demo','/a',200,'',0,0)`, now); err != nil {
+	if _, err := db.Exec(`INSERT INTO entries VALUES('a',?,'192.0.2.1:1',1,3,'SQLI-001','[{"rule":"SQLI-001","severity":"high","match":"union"}]','GET','demo','/a',200,'',0,0,'192.0.2.1',0)`, now); err != nil {
 		t.Fatal(err)
 	}
 	// Non-existent dir guarantees openStore(s.dir) would fail if called.

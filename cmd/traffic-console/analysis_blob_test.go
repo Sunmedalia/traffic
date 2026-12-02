@@ -179,19 +179,48 @@ func sortStrings(values []string) []string {
 	return out
 }
 
+func openReconstruction(t *testing.T, dir string) (*sql.DB, string) {
+	t.Helper()
+	report, err := readAnalysisReport(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.ReconstructionFile == "" {
+		t.Fatal("missing reconstruction_file in report")
+	}
+	path := filepath.Join(dir, report.ReconstructionFile)
+	db, err := sql.Open(index.Driver, analysisURL(path, "ro"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db, path
+}
+
 func TestAnalysisStoresBodiesAsRawBlobs(t *testing.T) {
 	dir, request, response := blobTestSession(t)
 	report := analyzeBlob(t, dir, blobRules(t, "BLOB_MARKER"), blobLimits)
-	if report.EngineVersion != analysisEngineVersion || report.ReconstructionVersion != replay.Version || report.ReconstructionReused || report.ReconstructedAt.IsZero() || report.Transactions != 3 || report.Alerts != 3 {
+	if report.EngineVersion != analysisEngineVersion || report.ReconstructionVersion != replay.Version || report.ReconstructionReused || report.ReconstructedAt.IsZero() || report.Transactions != 3 || report.Alerts != 3 || report.ReconstructionFile == "" || report.BodyCodec != index.BlobCodecFlate1 {
 		t.Fatalf("report %+v", report)
 	}
-	db := openGeneration(t, dir)
-	var data, rawRequest, rawResponse []byte
-	if err := db.QueryRow("SELECT data,request_raw,response_raw FROM requests WHERE json_extract(data,'$.url')='/upload?id=1'").Scan(&data, &rawRequest, &rawResponse); err != nil {
+	reconDB, _ := openReconstruction(t, dir)
+	var data, storedRequest, storedResponse []byte
+	if err := reconDB.QueryRow("SELECT data,request_raw,response_raw FROM requests WHERE json_extract(data,'$.url')='/upload?id=1'").Scan(&data, &storedRequest, &storedResponse); err != nil {
+		t.Fatal(err)
+	}
+	rawRequest, err := index.DecompressBlob(storedRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawResponse, err := index.DecompressBlob(storedResponse)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(rawRequest, request) || !bytes.Equal(rawResponse, response) {
 		t.Fatal("BLOB bodies differ from the evidence")
+	}
+	if len(storedRequest) >= len(request)/2 {
+		t.Fatalf("compressible upload body was not compressed: stored=%d raw=%d", len(storedRequest), len(request))
 	}
 	var meta map[string]json.RawMessage
 	if err := json.Unmarshal(data, &meta); err != nil {
@@ -205,11 +234,18 @@ func TestAnalysisStoresBodiesAsRawBlobs(t *testing.T) {
 	if len(data) > 2048 {
 		t.Fatalf("metadata JSON is %d bytes", len(data))
 	}
-	// The published file holds no view that needs a connection function, so
-	// stock SQLite clients can open every object in it.
-	var views int
+	// Thin analysis-*.sqlite holds neither requests nor dead results table,
+	// and publishes no persistent views requiring custom functions.
+	db := openGeneration(t, dir)
+	var views, reqTables, resTables int
 	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='view'").Scan(&views); err != nil || views != 0 {
 		t.Fatal("persistent views", views, err)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='requests'").Scan(&reqTables); err != nil || reqTables != 0 {
+		t.Fatal("thin analysis should not duplicate requests table", reqTables, err)
+	}
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='results'").Scan(&resTables); err != nil || resTables != 0 {
+		t.Fatal("reconstructed engine 9 analysis should not write dead results table", resTables, err)
 	}
 	view := observeStore(t, dir)
 	var upload Transaction
@@ -280,7 +316,7 @@ func TestEngine5And6GenerationsRemainReadable(t *testing.T) {
 				t.Fatal(err)
 			}
 			inlineAnalysisBodies(t, path, engine)
-			report, layout, err := inspectAnalysis(dir, path)
+			report, layout, _, err := inspectAnalysis(dir, path)
 			if err != nil || layout != layoutEntries || report.EngineVersion != engine {
 				t.Fatal("legacy generation", layout, err)
 			}
@@ -308,7 +344,7 @@ func TestEngine5And6GenerationsRemainReadable(t *testing.T) {
 			if next.ReconstructionReused || next.Alerts != 2 {
 				t.Fatalf("re-analysis of legacy generation %+v", next)
 			}
-			if _, layout, err = inspectAnalysis(dir, mustAnalysisPath(t, dir)); err != nil || layout != layoutBlob {
+			if _, layout, _, err = inspectAnalysis(dir, mustAnalysisPath(t, dir)); err != nil || layout != layoutSplit {
 				t.Fatal("re-analysis layout", layout, err)
 			}
 		})
@@ -376,7 +412,7 @@ func TestRuleChangeReusesReconstruction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !second.ReconstructionReused || second.Transactions != 3 || second.Alerts != 2 || !second.ReconstructedAt.Equal(first.ReconstructedAt) || second.RulesSHA256 == first.RulesSHA256 {
+	if !second.ReconstructionReused || second.ReconstructionFile != first.ReconstructionFile || second.Transactions != 3 || second.Alerts != 2 || !second.ReconstructedAt.Equal(first.ReconstructedAt) || second.RulesSHA256 == first.RulesSHA256 {
 		t.Fatalf("second %+v", second)
 	}
 	if !reflect.DeepEqual(second.Reconstruction, first.Reconstruction) {
@@ -387,18 +423,18 @@ func TestRuleChangeReusesReconstruction(t *testing.T) {
 		t.Fatal(full, err)
 	}
 	sameRecords(t, "reused vs full replay", observeStore(t, dir), observeStore(t, fresh))
-	db := openGeneration(t, dir)
+	reconDB, _ := openReconstruction(t, dir)
 	var gaps []byte
-	if err = db.QueryRow("SELECT gaps FROM reconstruction WHERE id=1").Scan(&gaps); err != nil || len(gaps) == 0 {
-		t.Fatal("reconstruction metadata not copied", err)
+	if err = reconDB.QueryRow("SELECT gaps FROM reconstruction WHERE id=1").Scan(&gaps); err != nil || len(gaps) == 0 {
+		t.Fatal("reconstruction metadata missing", err)
 	}
 	var indexes int
-	if err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='requests_time'").Scan(&indexes); err != nil || indexes != 1 {
+	if err = reconDB.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='index' AND name='requests_time'").Scan(&indexes); err != nil || indexes != 1 {
 		t.Fatal("reused requests lack their index", err)
 	}
-	// A third run reuses the reused generation in turn.
+	// A third run reuses the same immutable reconstruction file in turn.
 	third := analyzeBlob(t, dir, blobRules(t, "BLOB_MARKER"), blobLimits)
-	if !third.ReconstructionReused || third.Alerts != 3 || !third.ReconstructedAt.Equal(first.ReconstructedAt) {
+	if !third.ReconstructionReused || third.ReconstructionFile != first.ReconstructionFile || third.Alerts != 3 || !third.ReconstructedAt.Equal(first.ReconstructedAt) {
 		t.Fatalf("third %+v", third)
 	}
 }
@@ -471,9 +507,9 @@ func TestReuseSkipsReplayOnlyWhenInputsMatch(t *testing.T) {
 		{"response limit", nil, replay.Options{RequestLimit: 1 << 20, ResponseLimit: 2 << 20}, false},
 		{"reconstruction version", func(t *testing.T, dir string) { editMetadata(t, dir, "$.reconstruction_version", replay.Version+1) }, blobLimits, false},
 		{"source signature", func(t *testing.T, dir string) { editMetadata(t, dir, "$.source_signature", "other") }, blobLimits, false},
-		{"missing reconstruction table", func(t *testing.T, dir string) { execGeneration(t, dir, "DROP TABLE reconstruction") }, blobLimits, false},
+		{"missing reconstruction table", func(t *testing.T, dir string) { execReconstruction(t, dir, "DROP TABLE reconstruction") }, blobLimits, false},
 		{"foreign requests layout", func(t *testing.T, dir string) {
-			execGeneration(t, dir, "ALTER TABLE requests ADD COLUMN extra BLOB")
+			execReconstruction(t, dir, "ALTER TABLE requests ADD COLUMN extra BLOB")
 		}, blobLimits, false},
 		{"removed generation", func(t *testing.T, dir string) {
 			if err := os.Remove(mustAnalysisPath(t, dir)); err != nil {
@@ -512,6 +548,22 @@ func TestReuseSkipsReplayOnlyWhenInputsMatch(t *testing.T) {
 func execGeneration(t *testing.T, dir, statement string, args ...any) {
 	t.Helper()
 	db, err := sql.Open(index.Driver, mustAnalysisPath(t, dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err = db.Exec(statement, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func execReconstruction(t *testing.T, dir, statement string, args ...any) {
+	t.Helper()
+	report, err := readAnalysisReport(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open(index.Driver, filepath.Join(dir, report.ReconstructionFile))
 	if err != nil {
 		t.Fatal(err)
 	}

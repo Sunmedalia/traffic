@@ -232,7 +232,7 @@ func discoverSessions(ctx context.Context, roots []string, caches ...*discoveryC
 		} else {
 			var problem string
 			check := sessionCheck{revision: revision}
-			s, err := openStore(dir)
+			s, err := openStoreSingle(dir)
 			if err == nil {
 				if s.analysis != nil {
 					check.analysisPresent = true
@@ -353,7 +353,7 @@ func (m *sessionBrowser) closeSession() {
 	m.generation++
 }
 func (m *sessionBrowser) openSession(dir string) error {
-	s, err := openStore(dir)
+	s, err := openStoreSingle(dir)
 	if err != nil {
 		return fmt.Errorf("无法打开会话: %w", err)
 	}

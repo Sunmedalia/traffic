@@ -30,7 +30,10 @@ import (
 // lets a re-analysis reuse an earlier generation's reconstruction.
 // Engine 8 fixes >4 KiB lenient request parsing in detection, broadens
 // Content-Encoding decoding (x-gzip/deflate), and hardens SQLI/WEBSHELL rules.
-const analysisEngineVersion = 8
+// Engine 9 splits immutable compressed reconstruction-*.sqlite from thin
+// analysis-*.sqlite, adds client_host/is_static/entry_alerts/ANALYZE (and
+// optional FTS5 trigram index), and stops writing dead results on raw sessions.
+const analysisEngineVersion = 9
 
 type analysisReport struct {
 	IntegrityWarnings []string      `json:"integrity_warnings,omitempty"`
@@ -50,8 +53,14 @@ type analysisReport struct {
 	Delivery          *Stats        `json:"delivery,omitempty"`
 	// ReconstructionVersion is the replay.Version that produced the requests.
 	ReconstructionVersion int `json:"reconstruction_version,omitempty"`
-	// ReconstructionReused reports that this run copied the requests of the
-	// previous generation instead of replaying the evidence again.
+	// ReconstructionFile names the immutable reconstruction-*.sqlite database
+	// shared across rule-only re-analyses in engine 9+.
+	ReconstructionFile string `json:"reconstruction_file,omitempty"`
+	// BodyCodec identifies the encoding of requests.request_raw/response_raw
+	// (empty = raw bytes in engines 7-8; "flate1" = CompressBlob in engine 9+).
+	BodyCodec string `json:"body_codec,omitempty"`
+	// ReconstructionReused reports that this run reused the reconstruction of
+	// an earlier generation instead of replaying the evidence again.
 	ReconstructionReused bool `json:"reconstruction_reused,omitempty"`
 	// ReconstructedAt is when the evidence was last actually replayed.
 	ReconstructedAt time.Time `json:"reconstructed_at,omitzero"`
@@ -157,15 +166,35 @@ func openAnalysisDB(dir string) (*sql.DB, error) {
 // discarded and publication syncs the file once, so per-transaction journaling
 // and fsync would only slow the build down.
 func openAnalysisBuild(path string) (*sql.DB, error) {
+	return openAnalysisBuildMode(path, false)
+}
+
+func openAnalysisBuildMode(path string, reconstructed bool) (*sql.DB, error) {
 	db, err := sql.Open(index.Driver, analysisURL(path, "rw"))
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(`PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY; PRAGMA locking_mode=EXCLUSIVE;
-CREATE TABLE results(id TEXT PRIMARY KEY, alerts TEXT NOT NULL);
+	schema := `PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY; PRAGMA locking_mode=EXCLUSIVE;
 CREATE TABLE metadata(id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
-` + entriesTable); err != nil {
+` + entriesTable + ";\n" + entryAlertsTable + ";"
+	if !reconstructed {
+		schema += "\nCREATE TABLE results(id TEXT PRIMARY KEY, alerts TEXT NOT NULL);"
+	}
+	if _, err = db.Exec(schema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
+
+func openReconstructionBuild(path string) (*sql.DB, error) {
+	db, err := sql.Open(index.Driver, analysisURL(path, "rw"))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY; PRAGMA locking_mode=EXCLUSIVE;`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -240,53 +269,93 @@ func analyzeInSession(ctx context.Context, dir, webhookURL string, rs []Rule, wi
 	}
 	// Building next to the session keeps large analyses off a RAM-backed /tmp
 	// and lets publication rename the file instead of copying it.
-	build, err := createAnalysisBuild(dir)
+	build, buildLock, err := createLockedAnalysisBuild(dir)
 	if err != nil {
 		return report, err
 	}
+	defer releaseBuildLock(dir, build, buildLock)
 	defer removeAnalysisBuild(dir, build)
-	db, err := openAnalysisBuild(filepath.Join(dir, build))
+	db, err := openAnalysisBuildMode(filepath.Join(dir, build), report.Reconstructed)
 	if err != nil {
 		return report, err
 	}
 	defer db.Close()
+	var (
+		reconBuild  string
+		reconFinal  string
+		reconLock   *os.File
+		reconReader *sql.DB
+	)
 	if report.Reconstructed {
 		report.ReconstructionVersion = replay.Version
-		reused, err := reuseReconstruction(ctx, dir, db, &report)
+		reconPath, reused, err := findReusableReconstruction(ctx, dir, &report)
 		if err != nil {
 			return report, err
 		}
 		if !reused {
-			stats, err := replay.Build(ctx, dir, db, limits)
+			reconBuild, reconFinal, reconLock, err = createLockedReconstructionBuild(dir)
 			if err != nil {
 				return report, err
 			}
+			defer releaseBuildLock(dir, reconBuild, reconLock)
+			defer removeAnalysisBuild(dir, reconBuild)
+			reconPath = filepath.Join(dir, reconBuild)
+			reconDB, err := openReconstructionBuild(reconPath)
+			if err != nil {
+				return report, err
+			}
+			buildLimits := limits
+			buildLimits.CompressBodies = true
+			stats, buildErr := replay.Build(ctx, dir, reconDB, buildLimits)
+			closeErr := reconDB.Close()
+			if buildErr != nil {
+				return report, buildErr
+			}
+			if closeErr != nil {
+				return report, closeErr
+			}
 			report.Reconstruction = &stats
 			report.ReconstructedAt = time.Now().UTC()
+			report.ReconstructionFile = reconFinal
+			report.BodyCodec = index.BlobCodecFlate1
 		}
+		reconReader, err = sql.Open(index.Driver, analysisURL(reconPath, "ro"))
+		if err != nil {
+			return report, err
+		}
+		reconReader.SetMaxOpenConns(1)
+		defer reconReader.Close()
 	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return report, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "DELETE FROM results"); err != nil {
-		return report, err
+	var resultsStmt *sql.Stmt
+	if !report.Reconstructed {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM results"); err != nil {
+			return report, err
+		}
+		resultsStmt, err = tx.PrepareContext(ctx, "INSERT INTO results VALUES(?,?)")
+		if err != nil {
+			return report, err
+		}
+		defer resultsStmt.Close()
 	}
-	stmt, err := tx.PrepareContext(ctx, "INSERT INTO results VALUES(?,?)")
-	if err != nil {
-		return report, err
-	}
-	defer stmt.Close()
-	entries, err := tx.PrepareContext(ctx, "INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+	entries, err := tx.PrepareContext(ctx, "INSERT INTO entries VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 	if err != nil {
 		return report, err
 	}
 	defer entries.Close()
+	entryAlertsStmt, err := tx.PrepareContext(ctx, "INSERT INTO entry_alerts VALUES(?,?,?,?,?,?,?)")
+	if err != nil {
+		return report, err
+	}
+	defer entryAlertsStmt.Close()
 	scanner := &scanTracker{clients: map[string]*scanState{}}
 	var rows *sql.Rows
 	if report.Reconstructed {
-		rows, err = tx.QueryContext(ctx, "SELECT id,time,client,data,request_raw,response_raw FROM requests ORDER BY time,id")
+		rows, err = reconReader.QueryContext(ctx, "SELECT id,time,client,data,request_raw,response_raw FROM requests ORDER BY time,id")
 	} else {
 		rows, err = source.QueryContext(ctx, "SELECT id,time,client,data,NULL,NULL FROM requests ORDER BY time,id")
 	}
@@ -297,6 +366,7 @@ func analyzeInSession(ctx context.Context, dir, webhookURL string, rs []Rule, wi
 	// Decoding and rule matching run on every CPU; scan correlation and writes
 	// stay in source order on this goroutine, so results match a serial run.
 	fieldPlan := planRuleFields(rs)
+	compressedBodies := report.Reconstructed && report.BodyCodec == index.BlobCodecFlate1
 	work := make(chan *analysisJob)
 	var workers sync.WaitGroup
 	for range runtime.GOMAXPROCS(0) {
@@ -305,15 +375,28 @@ func analyzeInSession(ctx context.Context, dir, webhookURL string, rs []Rule, wi
 			defer workers.Done()
 			br := bufio.NewReaderSize(nil, 4096)
 			for job := range work {
-				// Engine 7 metadata carries no bodies, so decoding no longer
-				// base64-decodes them; v1 index records still embed theirs.
-				if job.record, job.err = session.DecodeTransaction(job.raw); job.err == nil {
-					if len(job.request) > 0 {
+				// Engine 7+ metadata carries no base64 bodies, so unmarshal
+				// metadata directly and decompress BLOB bodies in parallel.
+				if report.Reconstructed {
+					job.err = json.Unmarshal(job.raw, &job.record)
+				} else {
+					job.record, job.err = session.DecodeTransaction(job.raw)
+				}
+				if job.err == nil && len(job.request) > 0 {
+					if compressedBodies {
+						job.record.Request, job.err = index.DecompressBlob(job.request)
+					} else {
 						job.record.Request = job.request
 					}
-					if len(job.response) > 0 {
+				}
+				if job.err == nil && len(job.response) > 0 {
+					if compressedBodies {
+						job.record.Response, job.err = index.DecompressBlob(job.response)
+					} else {
 						job.record.Response = job.response
 					}
+				}
+				if job.err == nil {
 					job.record.Alerts = detectWithPlan(job.record, rs, fieldPlan, limits.RequestLimit, limits.ResponseLimit, br)
 				}
 				job.raw, job.request, job.response = nil, nil, nil
@@ -350,15 +433,22 @@ func analyzeInSession(ctx context.Context, dir, webhookURL string, rs []Rule, wi
 		}
 		// Entries are keyed and timed like the source row so list order and
 		// filters match the stored index exactly.
-		values, err := entryValues(job.id, job.at, job.client, record)
+		values, clientHost, err := entryValues(job.id, job.at, job.client, record)
 		if err != nil {
 			return err
 		}
-		if _, err = stmt.ExecContext(ctx, job.id, values[entryAlertsColumn]); err != nil {
-			return err
+		if resultsStmt != nil {
+			if _, err = resultsStmt.ExecContext(ctx, job.id, values[entryAlertsColumn]); err != nil {
+				return err
+			}
 		}
 		if _, err = entries.ExecContext(ctx, values...); err != nil {
 			return err
+		}
+		for ord, alert := range record.Alerts {
+			if _, err = entryAlertsStmt.ExecContext(ctx, job.id, ord, job.at, alert.Rule, severityRank(alert.Severity), clientHost, alert.Match); err != nil {
+				return err
+			}
 		}
 		report.Transactions++
 		report.Alerts += uint64(len(record.Alerts))
@@ -402,11 +492,26 @@ func analyzeInSession(ctx context.Context, dir, webhookURL string, rs []Rule, wi
 	if err = rows.Close(); err != nil {
 		return report, err
 	}
+	if reconReader != nil {
+		if err = reconReader.Close(); err != nil {
+			return report, err
+		}
+		reconReader = nil
+	}
 	if scanner.skipped != (scanSkipped{}) {
 		skipped := scanner.skipped
 		report.ScanSkipped = &skipped
 	}
-	if _, err = tx.ExecContext(ctx, entriesIndexes); err != nil {
+	if _, err = tx.ExecContext(ctx, entriesIndexes+"\n"+entryAlertsIndexes); err != nil {
+		return report, err
+	}
+	if sqliteHasFTS5(ctx, tx) {
+		if _, err = tx.ExecContext(ctx, `CREATE VIRTUAL TABLE entries_fts USING fts5(host, url, content='entries', content_rowid='rowid', tokenize='trigram');
+INSERT INTO entries_fts(entries_fts) VALUES('rebuild');`); err != nil {
+			return report, err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, "ANALYZE"); err != nil {
 		return report, err
 	}
 	signature, err := sourceSignature(dir)
@@ -444,7 +549,7 @@ func analyzeInSession(ctx context.Context, dir, webhookURL string, rs []Rule, wi
 	if err = ctx.Err(); err != nil {
 		return report, err
 	}
-	if err = publishAnalysis(ctx, dir, build); err != nil {
+	if err = publishAnalysisWithRecon(ctx, dir, build, reconBuild, report.ReconstructionFile); err != nil {
 		return report, err
 	}
 	// Explicitly requested delivery happens only after successful publication.
@@ -452,7 +557,7 @@ func analyzeInSession(ctx context.Context, dir, webhookURL string, rs []Rule, wi
 		delivery := &deliveryReport{}
 		webhook := newAlertWebhookContext(ctx, delivery, webhookURL, os.Getenv("TRAFFIC_WEBHOOK_TOKEN"))
 		defer webhook.close()
-		view, err := openStore(dir)
+		view, err := openStoreSingle(dir)
 		if err != nil {
 			return report, err
 		}
@@ -509,86 +614,64 @@ func analyzeInSession(ctx context.Context, dir, webhookURL string, rs []Rule, wi
 // requestsColumns is the engine 7 requests layout, in table order.
 const requestsColumns = "id,time,client,alert,data,request_raw,response_raw"
 
-// reuseReconstruction fills db with the requests and reconstruction of the
-// current generation when that generation replayed the same evidence (source
-// signature) with the same replay version and body limits, so a run that only
-// changes rules or scan settings skips replay.Build. It returns false, with db
-// left empty, when no generation qualifies or the copy fails; the caller then
-// replays the evidence. The earlier generation is only ever attached read-only.
-func reuseReconstruction(ctx context.Context, dir string, db *sql.DB, report *analysisReport) (bool, error) {
+// findReusableReconstruction checks whether the current published analysis
+// already references a compatible immutable reconstruction-*.sqlite database.
+// When matched, rule-only re-analysis reads directly from that database with
+// zero BLOB copying and skips replay.Build completely.
+func findReusableReconstruction(ctx context.Context, dir string, report *analysisReport) (string, bool, error) {
 	if !analysisExists(dir) {
-		return false, nil
+		return "", false, nil
 	}
 	path, err := analysisDatabasePath(dir)
 	if err != nil {
-		return false, nil
+		return "", false, nil
 	}
-	conn, err := db.Conn(ctx)
+	prevDB, err := sql.Open(index.Driver, analysisURL(path, "ro"))
 	if err != nil {
-		return false, err
+		return "", false, nil
 	}
-	defer conn.Close()
-	// A generation removed by a concurrent publication fails to attach and
-	// simply means a full replay.
-	if _, err = conn.ExecContext(ctx, "ATTACH DATABASE ? AS previous", analysisURL(path, "ro")); err != nil {
-		return false, nil
-	}
-	defer conn.ExecContext(context.Background(), "DETACH DATABASE previous")
-	// Decide from the attached file itself, not from an earlier inspection,
-	// so the pointer moving in between cannot pair stale requests with a match.
-	previous, layout, err := readAnalysisSchema(ctx, conn, "previous")
-	if err != nil || layout != layoutBlob || !previous.Reconstructed ||
+	defer prevDB.Close()
+	prevDB.SetMaxOpenConns(1)
+	previous, layout, _, err := readAnalysisSchema(ctx, prevDB, "main")
+	if err != nil || layout != layoutSplit || !previous.Reconstructed ||
+		!reconstructionGeneration.MatchString(previous.ReconstructionFile) ||
 		previous.ReconstructionVersion != replay.Version ||
 		previous.RequestLimit != report.RequestLimit || previous.ResponseLimit != report.ResponseLimit ||
 		previous.Source == "" || previous.Source != report.Source {
-		return false, nil
+		return "", false, nil
 	}
+	reconPath, err := validateRegularFileInDir(dir, previous.ReconstructionFile)
+	if err != nil {
+		return "", false, nil
+	}
+	reconDB, err := sql.Open(index.Driver, analysisURL(reconPath, "ro"))
+	if err != nil {
+		return "", false, nil
+	}
+	defer reconDB.Close()
+	reconDB.SetMaxOpenConns(1)
 	var columns string
-	if err = conn.QueryRowContext(ctx, "SELECT group_concat(name,',') FROM (SELECT name FROM pragma_table_info('requests','previous') ORDER BY cid)").Scan(&columns); err != nil || columns != requestsColumns {
-		return false, nil
+	if err = reconDB.QueryRowContext(ctx, "SELECT group_concat(name,',') FROM (SELECT name FROM pragma_table_info('requests') ORDER BY cid)").Scan(&columns); err != nil || columns != requestsColumns {
+		return "", false, nil
 	}
-	var stats, gaps []byte
-	if err = conn.QueryRowContext(ctx, "SELECT stats,gaps FROM previous.reconstruction WHERE id=1").Scan(&stats, &gaps); err != nil {
-		return false, nil
+	var stats []byte
+	if err = reconDB.QueryRowContext(ctx, "SELECT stats FROM reconstruction WHERE id=1").Scan(&stats); err != nil {
+		return "", false, nil
 	}
 	var reconstruction Stats
 	if err = json.Unmarshal(stats, &reconstruction); err != nil {
-		return false, nil
-	}
-	// INSERT ... SELECT * into an empty table of the same layout lets SQLite
-	// copy records page by page without decoding them.
-	copyErr := func() error {
-		for _, statement := range []string{
-			replay.RequestsTable,
-			"INSERT INTO main.requests SELECT * FROM previous.requests",
-			replay.RequestsIndex,
-			replay.ReconstructionTable,
-		} {
-			if _, err := conn.ExecContext(ctx, statement); err != nil {
-				return err
-			}
-		}
-		_, err := conn.ExecContext(ctx, "INSERT INTO main.reconstruction VALUES(1,?,?)", stats, gaps)
-		return err
-	}()
-	if copyErr != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		if _, err = conn.ExecContext(ctx, "DROP TABLE IF EXISTS main.requests; DROP TABLE IF EXISTS main.reconstruction"); err != nil {
-			return false, err
-		}
-		fmt.Fprintf(os.Stderr, "本地分析：复用上次还原结果失败，改为重新还原：%v\n", copyErr)
-		return false, nil
+		return "", false, nil
 	}
 	report.Reconstruction = &reconstruction
+	report.ReconstructionFile = previous.ReconstructionFile
+	report.BodyCodec = previous.BodyCodec
 	report.ReconstructionReused = true
 	report.ReconstructedAt = previous.ReconstructedAt
 	if report.ReconstructedAt.IsZero() {
 		report.ReconstructedAt = previous.Completed
 	}
-	fmt.Fprintln(os.Stderr, "本地分析：证据与还原参数未变，复用上次还原结果，跳过 PCAP/TLS 重放")
-	return true, nil
+	fmt.Fprintln(os.Stderr, "本地分析：证据与还原参数未变，直接复用只读重建库，跳过 PCAP/TLS 重放与报文拷贝")
+	return reconPath, true, nil
 }
 
 func readAnalysisReport(dir string) (*analysisReport, error) {

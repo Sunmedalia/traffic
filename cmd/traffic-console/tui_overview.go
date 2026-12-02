@@ -44,7 +44,7 @@ func loadTUIOverview(ctx context.Context, s *Store) (*tuiOverview, error) {
 		return nil, fmt.Errorf("会话未打开")
 	}
 	if !s.reader || s.db == nil {
-		fresh, err := openStore(s.dir)
+		fresh, err := openStoreSingle(s.dir)
 		if err != nil {
 			return nil, err
 		}
@@ -53,13 +53,13 @@ func loadTUIOverview(ctx context.Context, s *Store) (*tuiOverview, error) {
 	}
 	var err error
 	result := &tuiOverview{}
-	if result.Summary, err = querySessionSummary(ctx, s.db, tuiFilter{}); err != nil {
+	if result.Summary, err = querySessionSummaryWithCaps(ctx, s.db, tuiFilter{}, s.caps); err != nil {
 		return nil, err
 	}
-	if result.Timeline, err = querySessionTimeline(ctx, s.db, tuiFilter{}, false); err != nil {
+	if result.Timeline, err = querySessionTimelineWithCaps(ctx, s.db, tuiFilter{}, false, s.caps); err != nil {
 		return nil, err
 	}
-	recent, err := loadTUISnapshot(ctx, s, tuiFilter{}, true, 0, "", nil, 8)
+	recent, err := loadTUISnapshotOptions(ctx, s, tuiFilter{}, true, 0, "", nil, nil, snapshotOptions{pageSize: 8, skipNewer: true})
 	if err != nil {
 		return nil, err
 	}
@@ -72,14 +72,14 @@ func loadTUITimeline(ctx context.Context, s *Store, filter tuiFilter, alertsOnly
 		return nil, fmt.Errorf("会话未打开")
 	}
 	if !s.reader || s.db == nil {
-		fresh, err := openStore(s.dir)
+		fresh, err := openStoreSingle(s.dir)
 		if err != nil {
 			return nil, err
 		}
 		defer fresh.db.Close()
 		s = fresh
 	}
-	timeline, err := querySessionTimeline(ctx, s.db, filter, alertsOnly)
+	timeline, err := querySessionTimelineWithCaps(ctx, s.db, filter, alertsOnly, s.caps)
 	return &timeline, err
 }
 

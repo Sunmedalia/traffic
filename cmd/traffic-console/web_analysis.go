@@ -113,6 +113,9 @@ func (w *webServer) handleAnalyze(rw http.ResponseWriter, r *http.Request) {
 		} else {
 			job.State = "succeeded"
 			job.Report = &report
+			if w.stores != nil {
+				w.stores.invalidateDir(dir)
+			}
 		}
 	}()
 	w.jobMu.Unlock()

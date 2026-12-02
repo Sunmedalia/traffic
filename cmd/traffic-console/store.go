@@ -22,24 +22,34 @@ type Store struct {
 	dir          string
 	reader       bool
 	analysis     *analysisReport
+	analysisPath string
 	analysisNote string
+	caps         storeCaps
 }
 
 func openStore(dir string) (*Store, error) {
+	return openStoreConns(dir, storeReaders)
+}
+
+func openStoreSingle(dir string) (*Store, error) {
+	return openStoreConns(dir, 1)
+}
+
+func openStoreConns(dir string, conns int) (*Store, error) {
 	before, _ := analysisDatabasePath(dir)
-	s, err := openStoreOnce(dir)
+	s, err := openStoreOnce(dir, conns)
 	if err != nil {
 		after, pathErr := analysisDatabasePath(dir)
 		if pathErr == nil && before != after {
-			return openStoreOnce(dir)
+			return openStoreOnce(dir, conns)
 		}
 	}
 	return s, err
 }
 
-func openStoreOnce(dir string) (*Store, error) {
+func openStoreOnce(dir string, conns int) (*Store, error) {
 	if rawSession(dir) {
-		return openRawStore(dir)
+		return openRawStoreConns(dir, conns)
 	}
 	dsn, err := index.IndexDSN(dir, "ro")
 	if err != nil {
@@ -55,10 +65,11 @@ func openStoreOnce(dir string) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		report, layout, err := inspectAnalysis(dir, path)
+		report, layout, caps, err := inspectAnalysis(dir, path)
 		if err != nil {
 			s.analysisNote = "本地分析结果不可用：采集索引已变化或分析库无效，请重新运行 traffic-console analyze"
 			setup = legacyViews("")
+			s.caps = storeCaps{hasEntryExtras: true, legacyView: true}
 		} else {
 			// Results contain alerts and list fields only; bodies always come from collected evidence.
 			setup = []index.Statement{{SQL: "ATTACH DATABASE ? AS analysis", Args: []any{analysisURL(path, "ro")}}}
@@ -68,9 +79,12 @@ func openStoreOnce(dir string) (*Store, error) {
 				setup = append(setup, legacyViews("analysis.results")...)
 			}
 			s.analysis = report
+			s.analysisPath = path
+			s.caps = caps
 		}
 	} else {
 		setup = legacyViews("")
+		s.caps = storeCaps{hasEntryExtras: true, legacyView: true}
 		var manifest struct {
 			DetectionMode string `json:"detection_mode"`
 		}
@@ -79,8 +93,8 @@ func openStoreOnce(dir string) (*Store, error) {
 		}
 	}
 	// A v1 index stores each record as one JSON including its bodies.
-	setup = append(setup, storedRecordsView(false))
-	if s.db, err = index.OpenReader(dsn, storeReaders, setup...); err != nil {
+	setup = append(setup, storedRecordsView("main.requests", false, false))
+	if s.db, err = index.OpenReader(dsn, conns, setup...); err != nil {
 		return nil, err
 	}
 	return s, nil

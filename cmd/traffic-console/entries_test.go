@@ -110,12 +110,17 @@ func downgradeAnalysis(t testing.TB, dir string) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err = db.Exec("DROP VIEW IF EXISTS records; DROP TABLE entries"); err != nil {
+	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS results(id TEXT PRIMARY KEY, alerts TEXT NOT NULL);
+INSERT OR REPLACE INTO results SELECT id, alerts FROM entries;
+DROP VIEW IF EXISTS records;
+DROP TABLE IF EXISTS entry_alerts;
+DROP TABLE IF EXISTS entries_fts;
+DROP TABLE entries;`); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// inlineAnalysisBodies rewrites an engine 7 generation at path into the layout
+// inlineAnalysisBodies rewrites an engine 7-9 generation at path into the layout
 // engines 5 and 6 published: bodies back inside requests.data as base64 JSON,
 // a persistent records view and engine metadata without reuse fields. It is a
 // no-op on generations without reconstructed requests.
@@ -126,6 +131,46 @@ func inlineAnalysisBodies(t testing.TB, path string, engine int) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	var metaRaw []byte
+	if err = db.QueryRow("SELECT data FROM metadata WHERE id=1").Scan(&metaRaw); err != nil {
+		t.Fatal(err)
+	}
+	var meta analysisReport
+	if err = json.Unmarshal(metaRaw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.ReconstructionFile != "" {
+		reconPath := filepath.Join(filepath.Dir(path), meta.ReconstructionFile)
+		if _, err = db.Exec("ATTACH DATABASE ? AS recon", analysisURL(reconPath, "ro")); err != nil {
+			t.Fatal(err)
+		}
+		fn := "traffic_record_json"
+		if meta.BodyCodec == index.BlobCodecFlate1 {
+			fn = "traffic_record_json_compressed"
+		}
+		for _, statement := range []string{
+			"CREATE TABLE requests(id TEXT PRIMARY KEY,time TEXT,client TEXT,alert INTEGER,data BLOB)",
+			"INSERT INTO requests SELECT id,time,client,alert,CAST(" + fn + "(data,request_raw,response_raw,NULL) AS BLOB) FROM recon.requests",
+			"CREATE INDEX requests_time ON requests(time,id)",
+			"DETACH DATABASE recon",
+			"DROP TABLE IF EXISTS entry_alerts",
+			"DROP TABLE IF EXISTS entries_fts",
+			"DROP VIEW IF EXISTS records",
+			"CREATE VIEW records AS " + recordsSelect("requests", "entries"),
+			"UPDATE metadata SET data=json_remove(json_set(data,'$.engine_version',?),'$.reconstruction_version','$.reconstruction_reused','$.reconstructed_at','$.reconstruction_file','$.body_codec')",
+			"VACUUM",
+		} {
+			var args []any
+			if strings.Contains(statement, "?") {
+				args = []any{engine}
+			}
+			if _, err = db.Exec(statement, args...); err != nil {
+				t.Fatal(statement, err)
+			}
+		}
+		_ = os.Remove(reconPath)
+		return
+	}
 	var blob int
 	if err = db.QueryRow("SELECT count(*) FROM pragma_table_info('requests') WHERE name='request_raw'").Scan(&blob); err != nil {
 		t.Fatal(err)

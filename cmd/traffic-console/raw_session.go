@@ -19,6 +19,26 @@ func rawSession(dir string) bool {
 }
 
 func openRawStore(dir string) (*Store, error) {
+	return openRawStoreConns(dir, storeReaders)
+}
+
+func validateRegularFileInDir(dir, name string) (string, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	info, err := root.Lstat(name)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", os.ErrInvalid
+	}
+	return filepath.Join(dir, name), nil
+}
+
+func openRawStoreConns(dir string, conns int) (*Store, error) {
 	if err := validateAnalysisDestination(dir); err != nil {
 		return nil, err
 	}
@@ -27,22 +47,47 @@ func openRawStore(dir string) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		if report, layout, inspectErr := inspectAnalysis(dir, path); inspectErr == nil {
+		if report, layout, caps, inspectErr := inspectAnalysis(dir, path); inspectErr == nil {
 			var setup []index.Statement
+			ok := true
 			switch layout {
 			case layoutResults:
 				setup = legacyViews("main.results")
+				setup = append(setup, storedRecordsView("main.requests", false, false))
+			case layoutEntries:
+				setup = append(setup, storedRecordsView("main.requests", false, false))
 			case layoutBlob:
-				// Engine 7 publishes no records view: assembling bodies needs
+				// Engine 7-8 publishes no records view: assembling bodies needs
 				// a connection function, so the view is per connection.
-				setup = []index.Statement{{SQL: "CREATE TEMP VIEW records AS " + blobRecordsSelect("main.requests", "main.entries")}}
+				compressed := report.BodyCodec == index.BlobCodecFlate1
+				setup = []index.Statement{
+					{SQL: "CREATE TEMP VIEW records AS " + blobRecordsSelect("main.requests", "main.entries", compressed)},
+					storedRecordsView("main.requests", true, compressed),
+				}
+			case layoutSplit:
+				// Engine 9 stores immutable requests in reconstruction-*.sqlite
+				// and attaches it read-only alongside the thin analysis-*.sqlite.
+				if !reconstructionGeneration.MatchString(report.ReconstructionFile) {
+					ok = false
+				} else if reconPath, reconErr := validateRegularFileInDir(dir, report.ReconstructionFile); reconErr != nil {
+					ok = false
+				} else {
+					compressed := report.BodyCodec == index.BlobCodecFlate1
+					setup = []index.Statement{
+						{SQL: "ATTACH DATABASE ? AS recon", Args: []any{analysisURL(reconPath, "ro")}},
+						{SQL: "CREATE TEMP VIEW requests AS SELECT * FROM recon.requests"},
+						{SQL: "CREATE TEMP VIEW records AS " + blobRecordsSelect("recon.requests", "main.entries", compressed)},
+						storedRecordsView("recon.requests", true, compressed),
+					}
+				}
 			}
-			setup = append(setup, storedRecordsView(layout == layoutBlob))
-			db, err := index.OpenReader(analysisURL(path, "ro"), storeReaders, setup...)
-			if err != nil {
-				return nil, err
+			if ok {
+				db, err := index.OpenReader(analysisURL(path, "ro"), conns, setup...)
+				if err != nil {
+					return nil, err
+				}
+				return &Store{db: db, dir: dir, reader: true, analysis: report, analysisPath: path, caps: caps}, nil
 			}
-			return &Store{db: db, dir: dir, reader: true, analysis: report}, nil
 		}
 	}
 	// Each :memory: connection is a separate database, so keep exactly one.
@@ -51,9 +96,9 @@ func openRawStore(dir string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(replay.RequestsTable + `;` + entriesTable + `;CREATE VIEW records AS ` + blobRecordsSelect("requests", "entries") + `;` + storedRecordsView(true).SQL); err != nil {
+	if _, err = db.Exec(replay.RequestsTable + `;` + entriesTable + `;` + entryAlertsTable + `;CREATE VIEW records AS ` + blobRecordsSelect("requests", "entries", false) + `;` + storedRecordsView("main.requests", true, false).SQL); err != nil {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db, dir: dir, reader: true, analysisNote: "原始采集会话尚未还原或输入已变化；请运行 traffic-console analyze，或在 Web「分析」页中开始分析"}, nil
+	return &Store{db: db, dir: dir, reader: true, caps: storeCaps{hasEntryExtras: true, hasEntryAlerts: true}, analysisNote: "原始采集会话尚未还原或输入已变化；请运行 traffic-console analyze，或在 Web「分析」页中开始分析"}, nil
 }
