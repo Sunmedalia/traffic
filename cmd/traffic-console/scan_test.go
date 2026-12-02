@@ -10,10 +10,20 @@ import (
 	"time"
 )
 
+type sweepPath struct {
+	when   time.Time
+	status int
+}
+
+type sweepState struct {
+	paths     map[string]sweepPath
+	lastAlert time.Time
+}
+
 // sweepScanner is the original full-sweep SCAN-001 tracker. The heap-based
 // tracker must produce the same alerts and state for any transaction order.
 type sweepScanner struct {
-	clients map[string]*scanState
+	clients map[string]*sweepState
 }
 
 func (scans *sweepScanner) scan(t Transaction, scanWindow time.Duration, scanThreshold int) *Alert {
@@ -40,14 +50,14 @@ func (scans *sweepScanner) scan(t Transaction, scanWindow time.Duration, scanThr
 		if len(scans.clients) >= 2000 {
 			return nil
 		}
-		s = &scanState{paths: map[string]scanPath{}}
+		s = &sweepState{paths: map[string]sweepPath{}}
 		scans.clients[host] = s
 	}
 	path := strings.SplitN(t.URL, "?", 2)[0]
 	if _, ok := s.paths[path]; !ok && len(s.paths) >= 1000 {
 		return nil
 	}
-	s.paths[path] = scanPath{now, t.Status}
+	s.paths[path] = sweepPath{now, t.Status}
 	missing := 0
 	for _, x := range s.paths {
 		if x.status == 404 {
@@ -82,7 +92,7 @@ func TestScanMatchesFullSweep(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			r := rand.New(rand.NewSource(int64(len(test.name))))
-			want := &sweepScanner{clients: map[string]*scanState{}}
+			want := &sweepScanner{clients: map[string]*sweepState{}}
 			got := &scanTracker{clients: map[string]*scanState{}}
 			now := base
 			alerts, fullClients, fullPaths := 0, false, false
@@ -126,11 +136,15 @@ func TestScanMatchesFullSweep(t *testing.T) {
 			tracked := 0
 			for host, w := range want.clients {
 				g := got.clients[host]
-				if g == nil || !reflect.DeepEqual(g.paths, w.paths) || !g.lastAlert.Equal(w.lastAlert) {
+				if g == nil || len(g.paths) != len(w.paths) || !g.lastAlert.Equal(w.lastAlert) {
 					t.Fatalf("client %s differs", host)
 				}
 				missing := 0
-				for _, x := range w.paths {
+				for path, x := range w.paths {
+					entry := g.paths[hashScanPath(path)]
+					if entry == nil || !entry.when.Equal(x.when) || entry.status != x.status {
+						t.Fatalf("client %s path %s differs: got=%+v want=%+v", host, path, entry, x)
+					}
 					if x.status == 404 {
 						missing++
 					}
@@ -143,8 +157,8 @@ func TestScanMatchesFullSweep(t *testing.T) {
 			if got.tracked != tracked {
 				t.Fatalf("tracked %d, want %d", got.tracked, tracked)
 			}
-			if len(got.seen) > 2*tracked+4096+1 {
-				t.Fatalf("expiry heap holds %d sightings for %d paths", len(got.seen), tracked)
+			if len(got.seen) != tracked {
+				t.Fatalf("intrusive heap holds %d sightings for %d live paths", len(got.seen), tracked)
 			}
 		})
 	}

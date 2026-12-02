@@ -10,14 +10,16 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
+	"net/netip"
 	"os"
 	"regexp"
 	"regexp/syntax"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
+	"github.com/Sunmedalia/traffic/internal/index"
 	"github.com/Sunmedalia/traffic/internal/session"
 )
 
@@ -193,14 +195,27 @@ func detectWithLimits(t Transaction, rs []Rule, requestLimit, responseLimit int)
 func detectWithPlan(t Transaction, rs []Rule, plan ruleFieldPlan, requestLimit, responseLimit int, br *bufio.Reader) []Alert {
 	var out []Alert
 	var request, response *detectionHTTP
-	type fieldView struct{ field, view string }
-	views := map[fieldView][]decodedView{}
+	type cachedView struct {
+		ptr      *byte
+		length   int
+		variants []decodedView
+	}
+	var viewsBuf [8]cachedView
+	views := viewsBuf[:0]
 	match := func(rule Rule, text, view string) *Alert {
-		key := fieldView{rule.Field, view}
-		variants, ok := views[key]
-		if !ok {
+		ptr, length := unsafe.StringData(text), len(text)
+		var variants []decodedView
+		found := false
+		for i := range views {
+			if views[i].ptr == ptr && views[i].length == length {
+				variants = views[i].variants
+				found = true
+				break
+			}
+		}
+		if !found {
 			variants = decodeViews(text)
-			views[key] = variants
+			views = append(views, cachedView{ptr: ptr, length: length, variants: variants})
 		}
 		return matchDecodedViews(rule, variants, view)
 	}
@@ -444,81 +459,74 @@ func matchView(rule Rule, text, view string) *Alert {
 	return matchDecodedViews(rule, decodeViews(text), view)
 }
 
-func fromHex(c byte) (byte, bool) {
-	switch {
-	case c >= '0' && c <= '9':
-		return c - '0', true
-	case c >= 'a' && c <= 'f':
-		return c - 'a' + 10, true
-	case c >= 'A' && c <= 'F':
-		return c - 'A' + 10, true
-	}
-	return 0, false
-}
-
 func decodePercent(text string) string {
-	if strings.IndexAny(text, "%+") < 0 {
-		return text
-	}
-	if decoded, err := url.QueryUnescape(text); err == nil {
-		return decoded
-	}
-	var out strings.Builder
-	out.Grow(len(text))
-	for i := 0; i < len(text); i++ {
-		switch text[i] {
-		case '+':
-			out.WriteByte(' ')
-		case '%':
-			if i+2 < len(text) {
-				hi, ok1 := fromHex(text[i+1])
-				lo, ok2 := fromHex(text[i+2])
-				if ok1 && ok2 {
-					out.WriteByte(hi<<4 | lo)
-					i += 2
-					continue
-				}
-			}
-			out.WriteByte('%')
-		default:
-			out.WriteByte(text[i])
-		}
-	}
-	return out.String()
+	return index.DecodePercentOnce(text)
 }
 
-type scanPath struct {
-	when   time.Time
-	status int
+type scanPathKey struct {
+	h1, h2 uint64
 }
+
+func hashScanPath(path string) scanPathKey {
+	const (
+		offset64a = 14695981039346656037
+		offset64b = 1099511628211 ^ 0x9e3779b97f4a7c15
+		prime64   = 1099511628211
+	)
+	var h1 uint64 = offset64a
+	var h2 uint64 = offset64b
+	for i := 0; i < len(path); i++ {
+		c := uint64(path[i])
+		h1 ^= c
+		h1 *= prime64
+		h2 ^= c ^ uint64(i&0xff)
+		h2 *= prime64
+	}
+	return scanPathKey{h1: h1, h2: h2 ^ uint64(len(path))}
+}
+
+// scanEntry is owned by both scanState.paths and scanTracker.seen. Keeping its
+// heap index allows repeat sightings to update in place with heap.Fix instead
+// of pushing duplicate entries and rebuilding the heap, and hashing the path
+// avoids pinning long t.URL query strings in memory.
+type scanEntry struct {
+	when   time.Time
+	client string
+	path   scanPathKey
+	status int
+	index  int
+}
+
 type scanState struct {
-	paths map[string]scanPath
+	paths map[scanPathKey]*scanEntry
 	// missing counts paths whose latest status is HTTP 404.
 	missing   int
 	lastAlert time.Time
 }
 
-// scanSeen records one sighting of a path. A path seen again leaves its older
-// sighting in the heap; expiry skips sightings that no longer match the path.
-type scanSeen struct {
-	when         time.Time
-	client, path string
-}
-
-// scanHeap orders sightings oldest first, so expiry only touches the paths
-// that leave the window instead of every tracked path on every transaction.
-type scanHeap []scanSeen
+// scanHeap orders live path sightings oldest first.
+type scanHeap []*scanEntry
 
 func (h scanHeap) Len() int           { return len(h) }
 func (h scanHeap) Less(i, j int) bool { return h[i].when.Before(h[j].when) }
-func (h scanHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *scanHeap) Push(x any)        { *h = append(*h, x.(scanSeen)) }
+func (h scanHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+func (h *scanHeap) Push(x any) {
+	entry := x.(*scanEntry)
+	entry.index = len(*h)
+	*h = append(*h, entry)
+}
 func (h *scanHeap) Pop() any {
 	old := *h
-	x := old[len(old)-1]
-	old[len(old)-1] = scanSeen{}
-	*h = old[:len(old)-1]
-	return x
+	n := len(old)
+	entry := old[n-1]
+	old[n-1] = nil
+	entry.index = -1
+	*h = old[:n-1]
+	return entry
 }
 
 type scanTracker struct {
@@ -553,48 +561,42 @@ func scan(t Transaction) *Alert { return scanWithState(t, &scans, scanWindow, sc
 // clients left without paths, exactly as a full sweep would.
 func (scans *scanTracker) expire(now time.Time, scanWindow time.Duration) {
 	for len(scans.seen) > 0 && now.Sub(scans.seen[0].when) > scanWindow {
-		seen := heap.Pop(&scans.seen).(scanSeen)
-		s := scans.clients[seen.client]
+		entry := heap.Pop(&scans.seen).(*scanEntry)
+		s := scans.clients[entry.client]
 		if s == nil {
 			continue
 		}
-		x, ok := s.paths[seen.path]
-		if !ok || !x.when.Equal(seen.when) {
-			continue
-		}
-		delete(s.paths, seen.path)
+		delete(s.paths, entry.path)
 		scans.tracked--
-		if x.status == 404 {
+		if entry.status == 404 {
 			s.missing--
 		}
 		if len(s.paths) == 0 {
-			delete(scans.clients, seen.client)
+			delete(scans.clients, entry.client)
 		}
 	}
 }
 
-// compact rebuilds the heap from the live paths once superseded sightings
-// dominate it, so a client hitting one path at a high rate stays bounded.
-func (scans *scanTracker) compact() {
-	if len(scans.seen) <= 2*scans.tracked+4096 {
-		return
-	}
-	seen := make(scanHeap, 0, scans.tracked)
-	for client, s := range scans.clients {
-		for path, x := range s.paths {
-			seen = append(seen, scanSeen{x.when, client, path})
+func scanClientHost(client string) (string, bool) {
+	host, _, err := net.SplitHostPort(client)
+	if err == nil {
+		if host == "" || host == "unknown" {
+			return "", false
 		}
+		return host, true
 	}
-	heap.Init(&seen)
-	scans.seen = seen
+	if addr, parseErr := netip.ParseAddr(client); parseErr == nil {
+		return addr.Unmap().String(), true
+	}
+	return "", false
 }
 
 func scanWithState(t Transaction, scans *scanTracker, scanWindow time.Duration, scanThreshold int) *Alert {
 	if t.Status == 0 {
 		return nil
 	}
-	host, _, e := net.SplitHostPort(t.Client)
-	if e != nil || host == "unknown" {
+	host, ok := scanClientHost(t.Client)
+	if !ok {
 		return nil
 	}
 	scans.Lock()
@@ -607,27 +609,34 @@ func scanWithState(t Transaction, scans *scanTracker, scanWindow time.Duration, 
 			scans.skipped.Clients++
 			return nil
 		}
-		s = &scanState{paths: map[string]scanPath{}}
+		s = &scanState{paths: map[scanPathKey]*scanEntry{}}
 		scans.clients[host] = s
 	}
 	path, _, _ := strings.Cut(t.URL, "?")
-	if old, ok := s.paths[path]; ok {
-		if old.status == 404 {
+	pathKey := hashScanPath(path)
+	if entry, exists := s.paths[pathKey]; exists {
+		if entry.status == 404 {
 			s.missing--
 		}
+		entry.when = now
+		entry.status = t.Status
+		if t.Status == 404 {
+			s.missing++
+		}
+		heap.Fix(&scans.seen, entry.index)
 	} else {
 		if len(s.paths) >= maxScanPaths {
 			scans.skipped.Paths++
 			return nil
 		}
+		entry = &scanEntry{when: now, client: host, path: pathKey, status: t.Status}
+		s.paths[pathKey] = entry
 		scans.tracked++
+		if t.Status == 404 {
+			s.missing++
+		}
+		heap.Push(&scans.seen, entry)
 	}
-	s.paths[path] = scanPath{now, t.Status}
-	if t.Status == 404 {
-		s.missing++
-	}
-	heap.Push(&scans.seen, scanSeen{now, host, path})
-	scans.compact()
 	missing := s.missing
 	if len(s.paths) >= scanThreshold && missing*2 >= len(s.paths) && now.Sub(s.lastAlert) >= scanWindow {
 		s.lastAlert = now

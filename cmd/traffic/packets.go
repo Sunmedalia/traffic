@@ -24,6 +24,7 @@ type packetRing struct {
 	buffer        *bufio.Writer
 	writer        *pcapgo.Writer
 	segmentCloses chan<- evidenceSink
+	counter       *atomic.Int64
 	size          int64
 	index         int
 	link          uint32
@@ -43,7 +44,7 @@ func (r *packetRing) write(ci gopacket.CaptureInfo, b []byte) error {
 		if e != nil {
 			return e
 		}
-		r.file = newEvidenceFile(f)
+		r.file = newTrackedEvidenceFile(f, r.counter)
 		if r.buffer == nil {
 			r.buffer = bufio.NewWriterSize(r.file, 256<<10)
 			r.writer = pcapgo.NewWriterNanos(r.buffer)
@@ -86,6 +87,19 @@ func syncAndCloseSegment(file evidenceSink) error {
 
 const packetWriteQueueBytes = 16 << 20
 const packetWriteQueueItems = 32768
+const packetWriteSlabSize = 256 << 10
+
+func packetWriteBudgetBytes() int64 {
+	if collectorMemoryMiB <= 0 {
+		return packetWriteQueueBytes
+	}
+	scaled := (int64(collectorMemoryMiB) << 20) / 16
+	return max(int64(2<<20), min(int64(packetWriteQueueBytes), scaled))
+}
+
+type zeroCopyPacketHandle interface {
+	ZeroCopyReadPacketData() ([]byte, gopacket.CaptureInfo, error)
+}
 
 type packetWriteItem struct {
 	ci   gopacket.CaptureInfo
@@ -96,18 +110,20 @@ type packetWriteItem struct {
 // the capture loop. A separate worker makes retired segments durable. Live
 // capture reports pcap/write_queue_overflow when the packet queue fills.
 type packetWriter struct {
-	store    *Store
-	iface    string
-	ring     *packetRing
-	queue    chan packetWriteItem
-	done     chan struct{}
-	pending  atomic.Int64
-	dropped  atomic.Uint64
-	failed   atomic.Bool
-	reported uint64
-	mu       sync.Mutex
-	err      error
-	closed   bool
+	store       *Store
+	iface       string
+	ring        *packetRing
+	queue       chan packetWriteItem
+	done        chan struct{}
+	budgetBytes int64
+	slab        []byte
+	pending     atomic.Int64
+	dropped     atomic.Uint64
+	failed      atomic.Bool
+	reported    uint64
+	mu          sync.Mutex
+	err         error
+	closed      bool
 }
 
 type packetSink interface {
@@ -119,9 +135,10 @@ type packetSink interface {
 // syncPacketSink keeps each PCAPNG interface separate. Import can wait for
 // disk without discarding input. The reader bounds the number of interfaces.
 type syncPacketSink struct {
-	dir   string
-	input *offlinePacketHandle
-	rings map[int]*packetRing
+	dir     string
+	input   *offlinePacketHandle
+	rings   map[int]*packetRing
+	counter *atomic.Int64
 }
 
 func (w *syncPacketSink) write(ci gopacket.CaptureInfo, data []byte) (bool, error) {
@@ -131,7 +148,7 @@ func (w *syncPacketSink) write(ci gopacket.CaptureInfo, data []byte) (bool, erro
 		if w.input.IsPCAPNG() {
 			name = fmt.Sprintf("offline-%d", ci.InterfaceIndex)
 		}
-		ring = &packetRing{dir: w.dir, iface: name, link: w.input.Link, snaplen: w.input.Snap}
+		ring = &packetRing{dir: w.dir, iface: name, link: w.input.Link, snaplen: w.input.Snap, counter: w.counter}
 		w.rings[ci.InterfaceIndex] = ring
 	}
 	err := ring.write(ci, data)
@@ -147,7 +164,17 @@ func (w *syncPacketSink) close() error {
 }
 
 func newPacketWriter(s *Store, iface string, ring *packetRing) *packetWriter {
-	w := &packetWriter{store: s, iface: iface, ring: ring, queue: make(chan packetWriteItem, packetWriteQueueItems), done: make(chan struct{})}
+	if s != nil && ring != nil && ring.counter == nil {
+		ring.counter = &s.evidenceWrittenBytes
+	}
+	w := &packetWriter{
+		store:       s,
+		iface:       iface,
+		ring:        ring,
+		queue:       make(chan packetWriteItem, packetWriteQueueItems),
+		done:        make(chan struct{}),
+		budgetBytes: packetWriteBudgetBytes(),
+	}
 	go w.run()
 	return w
 }
@@ -161,22 +188,66 @@ func (w *packetWriter) failure() error {
 	return w.err
 }
 
+// copyIntoSlab packs accepted packets into a contiguous 256 KiB FIFO slab on
+// the single capture goroutine, reducing heap allocations from 1/packet to
+// ~1/1000 packets and preventing partial-batch sheds from pinning large slabs.
+func (w *packetWriter) copyIntoSlab(src []byte) []byte {
+	n := len(src)
+	if n == 0 {
+		return nil
+	}
+	if n > packetWriteSlabSize/2 {
+		dst := make([]byte, n)
+		copy(dst, src)
+		return dst
+	}
+	if len(w.slab) < n {
+		w.slab = make([]byte, packetWriteSlabSize)
+	}
+	dst := w.slab[:n:n]
+	copy(dst, src)
+	w.slab = w.slab[n:]
+	return dst
+}
+
 func (w *packetWriter) write(ci gopacket.CaptureInfo, data []byte) (bool, error) {
+	return w.enqueue(ci, data, len(data) > 0 && len(data) <= 4096)
+}
+
+func (w *packetWriter) writeCopy(ci gopacket.CaptureInfo, src []byte) (bool, error) {
+	return w.enqueue(ci, src, true)
+}
+
+func (w *packetWriter) enqueue(ci gopacket.CaptureInfo, src []byte, copyData bool) (bool, error) {
 	if err := w.failure(); err != nil {
 		return false, err
 	}
-	n := int64(len(data))
-	item := packetWriteItem{ci: ci, data: data}
-	if w.pending.Load()+n > packetWriteQueueBytes {
+	n := int64(len(src))
+	budget := w.budgetBytes
+	if budget <= 0 {
+		budget = packetWriteQueueBytes
+	}
+	if w.pending.Load()+n > budget || len(w.queue) >= cap(w.queue) {
 		w.dropped.Add(1)
 		return false, nil
 	}
+	data := src
+	if copyData {
+		data = w.copyIntoSlab(src)
+	}
+	item := packetWriteItem{ci: ci, data: data}
 	w.pending.Add(n)
+	if w.store != nil {
+		w.store.packetQueuePendingBytes.Add(n)
+	}
 	select {
 	case w.queue <- item:
 		return true, nil
 	default:
 		w.pending.Add(-n)
+		if w.store != nil {
+			w.store.packetQueuePendingBytes.Add(-n)
+		}
 		w.dropped.Add(1)
 		return false, nil
 	}
@@ -232,7 +303,11 @@ func (w *packetWriter) run() {
 			if !ok {
 				return
 			}
-			w.pending.Add(-int64(len(item.data)))
+			n := int64(len(item.data))
+			w.pending.Add(-n)
+			if w.store != nil {
+				w.store.packetQueuePendingBytes.Add(-n)
+			}
 			err = w.ring.write(item.ci, item.data)
 		case <-ticker.C:
 			w.reportDrops()
@@ -244,7 +319,11 @@ func (w *packetWriter) run() {
 			w.recordFailure(err)
 			// Keep draining so the capture loop never blocks on a dead writer.
 			for item := range w.queue {
-				w.pending.Add(-int64(len(item.data)))
+				n := int64(len(item.data))
+				w.pending.Add(-n)
+				if w.store != nil {
+					w.store.packetQueuePendingBytes.Add(-n)
+				}
 			}
 			return
 		}
@@ -349,11 +428,13 @@ func capturePackets(ctx context.Context, s *Store, p *eventRecorder, iface, filt
 		defer s.packetSourceState(iface, "stopped")
 	}
 	var writer packetSink
+	var liveWriter *packetWriter
 	if offline != nil {
-		writer = &syncPacketSink{dir: packetDir, input: offline, rings: make(map[int]*packetRing)}
+		writer = &syncPacketSink{dir: packetDir, input: offline, rings: make(map[int]*packetRing), counter: &s.evidenceWrittenBytes}
 	} else {
-		ring := &packetRing{dir: packetDir, iface: iface, link: uint32(h.LinkType()), snaplen: uint32(h.SnapLen())}
-		writer = newPacketWriter(s, iface, ring)
+		ring := &packetRing{dir: packetDir, iface: iface, link: uint32(h.LinkType()), snaplen: uint32(h.SnapLen()), counter: &s.evidenceWrittenBytes}
+		liveWriter = newPacketWriter(s, iface, ring)
+		writer = liveWriter
 	}
 	defer func() {
 		if err := writer.close(); err != nil {
@@ -361,6 +442,7 @@ func capturePackets(ctx context.Context, s *Store, p *eventRecorder, iface, filt
 		}
 	}()
 	live := input == ""
+	zeroCopy, _ := h.(zeroCopyPacketHandle)
 	poll, _ := h.(pollTimestamper)
 	if live {
 		s.notePacketPoll(time.Now())
@@ -418,7 +500,18 @@ func capturePackets(ctx context.Context, s *Store, p *eventRecorder, iface, filt
 				return errors.New("WinDivert packet drain timed out")
 			}
 		}
-		data, ci, e := h.ReadPacketData()
+		var (
+			data    []byte
+			ci      gopacket.CaptureInfo
+			e       error
+			useCopy bool
+		)
+		if live && zeroCopy != nil && liveWriter != nil {
+			data, ci, e = zeroCopy.ZeroCopyReadPacketData()
+			useCopy = true
+		} else {
+			data, ci, e = h.ReadPacketData()
+		}
 		batch++
 		if e == pcap.NextErrorTimeoutExpired {
 			publish()
@@ -436,7 +529,15 @@ func capturePackets(ctx context.Context, s *Store, p *eventRecorder, iface, filt
 		if len(data) == 0 && ci.CaptureLength == 0 && ci.Length > 0 {
 			progress.driverOverflow++
 		} else {
-			accepted, writeErr := writer.write(ci, data)
+			var (
+				accepted bool
+				writeErr error
+			)
+			if useCopy {
+				accepted, writeErr = liveWriter.writeCopy(ci, data)
+			} else {
+				accepted, writeErr = writer.write(ci, data)
+			}
 			if writeErr != nil {
 				return writeErr
 			}

@@ -38,6 +38,7 @@ func TestBatchedIndexBoundAndFinalFlush(t *testing.T) {
 	defer s.db.Close()
 	// Disable the timer in this case to exercise the exact count bound.
 	s.indexBatching = true
+	s.indexBatchOps = 64
 	for i := 0; i < 64; i++ {
 		if err := s.save(Transaction{ID: fmt.Sprint(i), Time: time.Now(), URL: fmt.Sprint(i)}); err != nil {
 			t.Fatal(err)

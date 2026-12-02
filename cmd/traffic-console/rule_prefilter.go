@@ -31,6 +31,7 @@ type stringSet struct {
 	values         []string
 	prefix, suffix string
 	bytes          string // all values are these single bytes
+	firstBytes     string // unique first bytes when prefix/suffix are empty
 }
 
 func newStringSet(values []string) *stringSet {
@@ -47,6 +48,23 @@ func newStringSet(values []string) *stringSet {
 	}
 	if single {
 		set.bytes = strings.Join(values, "")
+	} else if set.prefix == "" && set.suffix == "" && len(values) > 2 {
+		var seen [256]bool
+		var fb []byte
+		for _, value := range values {
+			if len(value) == 0 {
+				fb = nil
+				break
+			}
+			c := value[0]
+			if !seen[c] {
+				seen[c] = true
+				fb = append(fb, c)
+			}
+		}
+		if len(fb) > 0 && len(fb) <= 8 {
+			set.firstBytes = string(fb)
+		}
 	}
 	return set
 }
@@ -85,6 +103,9 @@ func (s *stringSet) occursIn(text string) bool {
 			}
 			at += i + 1
 		}
+	}
+	if s.firstBytes != "" && !strings.ContainsAny(text, s.firstBytes) {
+		return false
 	}
 	for _, value := range s.values {
 		if strings.Contains(text, value) {
@@ -196,7 +217,9 @@ func anyOfStrings(set []string) *prefilter {
 
 const (
 	// prefilterSetLimit bounds the strings one exact set may hold.
-	prefilterSetLimit = 32
+	// 64 keeps CMD-001's whitespace*command product (5*7=35) contiguous instead
+	// of falling back to single-byte [;|&] on ordinary Cookie/Content-Type headers.
+	prefilterSetLimit = 64
 	// Global budgets bound AST traversal and star-expansion splits so crafted
 	// nested quantifiers (e.g. (((...a...)x*)x*)...) never blow up exponentially.
 	maxPrefilterVisits = 1024

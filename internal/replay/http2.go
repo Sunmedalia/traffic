@@ -58,23 +58,32 @@ type h2Connection struct {
 // A discontinuity closes this state rather than reusing an uncertain HPACK table.
 func (p *HTTPProcessor) closeHTTP2(key, reason string) {
 	p.h2mu.Lock()
-	defer p.h2mu.Unlock()
-	p.closeHTTP2Locked(key, reason)
+	toSave := p.closeHTTP2Locked(key, reason, nil)
+	p.h2mu.Unlock()
+	p.saveHTTP2Transactions(toSave)
 }
-func (p *HTTPProcessor) closeHTTP2Locked(key, reason string) {
+func (p *HTTPProcessor) closeHTTP2Locked(key, reason string, dst []Transaction) []Transaction {
 	c := p.h2[key]
 	if c == nil {
-		return
+		return dst
 	}
 	for id, stream := range c.streams {
 		if len(stream.request.headers) > 0 {
-			p.saveHTTP2(c, id, stream, true, reason)
+			dst = append(dst, p.buildHTTP2Transaction(c, id, stream, true, reason))
 		}
 	}
 	p.h2bytes -= c.bytes
 	delete(p.h2, key)
+	return dst
 }
-func (p *HTTPProcessor) saveHTTP2(c *h2Connection, id uint32, s *h2Stream, incomplete bool, reason string) {
+func (p *HTTPProcessor) saveHTTP2Transactions(records []Transaction) {
+	for _, t := range records {
+		if err := p.s.save(t); err != nil {
+			p.s.fail(err)
+		}
+	}
+}
+func (p *HTTPProcessor) buildHTTP2Transaction(c *h2Connection, id uint32, s *h2Stream, incomplete bool, reason string) Transaction {
 	t := s.record
 	if t.ID == "" {
 		t = Transaction{ID: fmt.Sprintf("h2-%x", serial.Add(1)), Time: s.requestAt, Source: c.source, Client: c.meta.client, LocalEndpoint: c.meta.local, PID: c.meta.pid, TargetID: c.meta.targetID, Backend: c.meta.backend, Service: c.meta.service, Connection: c.meta.connection, Protocol: "HTTP/2.0", StreamID: id}
@@ -112,12 +121,11 @@ func (p *HTTPProcessor) saveHTTP2(c *h2Connection, id uint32, s *h2Stream, incom
 	if reason != "" {
 		t.IntegrityReasons = append(t.IntegrityReasons, reason)
 	}
-	if err := p.s.save(t); err != nil {
-		p.s.fail(err)
-	}
 	// Bodies remain in the stream; do not retain a second copy in record.
+	saved := t
 	t.Request, t.Response = nil, nil
 	s.record = t
+	return saved
 }
 func renderHTTP2(m h2Message, first string) []byte {
 	var b bytes.Buffer
@@ -133,8 +141,12 @@ func renderHTTP2(m h2Message, first string) []byte {
 	return b.Bytes()
 }
 func (p *HTTPProcessor) ingestHTTP2(key string, request bool, data []byte, meta frameContext, source string) {
+	var toSave []Transaction
 	p.h2mu.Lock()
-	defer p.h2mu.Unlock()
+	defer func() {
+		p.h2mu.Unlock()
+		p.saveHTTP2Transactions(toSave)
+	}()
 	if p.h2 == nil {
 		p.h2 = map[string]*h2Connection{}
 	}
@@ -158,7 +170,7 @@ func (p *HTTPProcessor) ingestHTTP2(key string, request bool, data []byte, meta 
 				}
 			}
 			p.s.gap("http2", oldest, "connection_limit", "connections", 1)
-			p.closeHTTP2Locked(oldest, "connection_limit")
+			toSave = p.closeHTTP2Locked(oldest, "connection_limit", toSave)
 		}
 		meta.connection = key
 		c = &h2Connection{streams: map[uint32]*h2Stream{}, meta: meta, source: source}
@@ -183,7 +195,7 @@ func (p *HTTPProcessor) ingestHTTP2(key string, request bool, data []byte, meta 
 		p.s.gap("http2", key, reason, "connections", 1)
 		for id, s := range c.streams {
 			if len(s.request.headers) > 0 {
-				p.saveHTTP2(c, id, s, true, reason)
+				toSave = append(toSave, p.buildHTTP2Transaction(c, id, s, true, reason))
 			}
 		}
 		p.h2bytes -= c.bytes
@@ -354,14 +366,16 @@ func (p *HTTPProcessor) ingestHTTP2(key string, request bool, data []byte, meta 
 		case *http2.RSTStreamFrame:
 			if stream != nil {
 				if len(stream.request.headers) > 0 {
-					p.saveHTTP2(c, id, stream, true, "http2_stream_reset")
+					toSave = append(toSave, p.buildHTTP2Transaction(c, id, stream, true, "http2_stream_reset"))
 				}
 				p.releaseHTTP2Stream(c, id)
 			}
 		case *http2.GoAwayFrame:
 			for streamID, s := range c.streams {
 				if streamID > f.LastStreamID {
-					p.saveHTTP2(c, streamID, s, true, "http2_goaway")
+					if len(s.request.headers) > 0 {
+						toSave = append(toSave, p.buildHTTP2Transaction(c, streamID, s, true, "http2_goaway"))
+					}
 					p.releaseHTTP2Stream(c, streamID)
 				}
 			}
@@ -435,20 +449,20 @@ func (p *HTTPProcessor) ingestHTTP2(key string, request bool, data []byte, meta 
 			d.end = false
 		}
 		consume(size + 9)
-		if stream != nil && c.streams[id] == stream && len(stream.request.headers) > 0 && (headerEnd || frame.Header().Flags.Has(http2.FlagDataEndStream)) {
-			p.saveHTTP2(c, id, stream, false, "")
-			if stream.request.ended && stream.response.ended {
-				p.releaseHTTP2Stream(c, id)
-			}
+		if stream != nil && c.streams[id] == stream && len(stream.request.headers) > 0 && stream.request.ended && stream.response.ended {
+			toSave = append(toSave, p.buildHTTP2Transaction(c, id, stream, false, ""))
+			p.releaseHTTP2Stream(c, id)
 		}
 		if p.h2bytes > h2MemoryLimit {
 			fail("buffer_limit")
 			return
 		}
 	}
-	// Release consumed backing storage instead of retaining a large frame tail.
+	// Release or compact consumed backing storage instead of retaining a large frame tail.
 	if len(d.buffer) == 0 {
 		d.buffer = nil
+	} else if cap(d.buffer) > max(4096, 4*len(d.buffer)) {
+		d.buffer = bytes.Clone(d.buffer)
 	}
 }
 func (p *HTTPProcessor) releaseHTTP2Stream(c *h2Connection, id uint32) {
@@ -457,10 +471,17 @@ func (p *HTTPProcessor) releaseHTTP2Stream(c *h2Connection, id uint32) {
 		return
 	}
 	n := len(s.request.body) + len(s.response.body)
-	for _, m := range []h2Message{s.request, s.response} {
-		for _, f := range append(m.headers, m.trailers...) {
-			n += len(f.Name) + len(f.Value)
-		}
+	for _, f := range s.request.headers {
+		n += len(f.Name) + len(f.Value)
+	}
+	for _, f := range s.request.trailers {
+		n += len(f.Name) + len(f.Value)
+	}
+	for _, f := range s.response.headers {
+		n += len(f.Name) + len(f.Value)
+	}
+	for _, f := range s.response.trailers {
+		n += len(f.Name) + len(f.Value)
 	}
 	c.bytes -= n
 	p.h2bytes -= n
@@ -490,6 +511,7 @@ func (p *HTTPProcessor) processHTTP2Reader(br *bufio.Reader, key, client, source
 		}
 		p.ingestHTTP2(key, true, b, meta, source)
 	}
+	var frameBuf []byte
 	for {
 		if _, err := br.Peek(1); err != nil {
 			return
@@ -498,8 +520,8 @@ func (p *HTTPProcessor) processHTTP2Reader(br *bufio.Reader, key, client, source
 		if timed, ok := r.(interface{ CaptureTime() time.Time }); ok {
 			meta.first = timed.CaptureTime()
 		}
-		header := make([]byte, 9)
-		_, err := io.ReadFull(br, header)
+		var header [9]byte
+		_, err := io.ReadFull(br, header[:])
 		if err != nil {
 			if err != io.EOF {
 				p.closeHTTP2(key, "http2_partial_frame")
@@ -512,8 +534,13 @@ func (p *HTTPProcessor) processHTTP2Reader(br *bufio.Reader, key, client, source
 			p.closeHTTP2(key, "http2_frame_limit")
 			return
 		}
-		payload := make([]byte, size)
-		if _, err := io.ReadFull(br, payload); err != nil {
+		total := 9 + size
+		if cap(frameBuf) < total {
+			frameBuf = make([]byte, total)
+		}
+		frame := frameBuf[:total]
+		copy(frame[:9], header[:])
+		if _, err := io.ReadFull(br, frame[9:]); err != nil {
 			p.closeHTTP2(key, "http2_partial_frame")
 			return
 		}
@@ -524,22 +551,24 @@ func (p *HTTPProcessor) processHTTP2Reader(br *bufio.Reader, key, client, source
 		if stream, ok := r.(*queuedStream); ok {
 			meta.updated = stream.latest
 		}
-		p.ingestHTTP2(key, request, append(header, payload...), meta, source)
+		p.ingestHTTP2(key, request, frame, meta, source)
 	}
 }
 
 // Keep deterministic ordering when finishing sessions, including reset streams.
 func (p *HTTPProcessor) finishHTTP2() {
 	p.h2mu.Lock()
-	defer p.h2mu.Unlock()
 	keys := make([]string, 0, len(p.h2))
 	for key := range p.h2 {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
+	var toSave []Transaction
 	for _, key := range keys {
-		p.closeHTTP2Locked(key, "http2_unfinished_at_stop")
+		toSave = p.closeHTTP2Locked(key, "http2_unfinished_at_stop", toSave)
 	}
+	p.h2mu.Unlock()
+	p.saveHTTP2Transactions(toSave)
 }
 
 func http2Trailers(fields []hpack.HeaderField) map[string][]string {

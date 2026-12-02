@@ -24,7 +24,7 @@ type HTTPProcessor struct {
 	responses      map[string][]responseData
 	responseBytes  int64
 	requestMethods map[string][]string
-	requestReady   chan struct{}
+	requestWaiters map[string]chan struct{}
 	responseCount  int
 	pairingLost    map[string]string
 	pairingStopped bool
@@ -49,7 +49,7 @@ const (
 )
 
 func newHTTP(s *Store) *HTTPProcessor {
-	return &HTTPProcessor{s: s, requestMethods: map[string][]string{}, requestReady: make(chan struct{}), pending: map[string][]Transaction{}, responses: map[string][]responseData{}, slots: make(chan struct{}, packetParserLimit)}
+	return &HTTPProcessor{s: s, requestMethods: map[string][]string{}, requestWaiters: map[string]chan struct{}{}, pending: map[string][]Transaction{}, responses: map[string][]responseData{}, slots: make(chan struct{}, packetParserLimit)}
 }
 func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int, incomplete bool) {
 	packetStream, _ := r.(*queuedStream)
@@ -106,7 +106,7 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				// request in the same queue prevents that request from arriving.
 				request = p.responseRequestNow(key)
 			} else {
-				request = p.responseRequest(key)
+				request = p.responseRequest(key, packetStream)
 			}
 			headerLength := bufferedHeaderLength(br)
 			recorder.begin(br, headerLength+p.s.responseLimit()+rawFramingSlack)
@@ -175,11 +175,8 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				} else {
 					p.pending[key] = queue[1:]
 				}
-				parked, inMemory := p.s.requests.take(t.ID)
 				p.mu.Unlock()
-				if inMemory {
-					t = parked
-				} else if err := p.s.restore(&t); err != nil {
+				if err := p.s.restorePending(&t); err != nil {
 					// The cache spilled this request; SQLite must hold it.
 					t.Incomplete = true
 					p.s.problem(err)
@@ -197,18 +194,20 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				}
 				continue
 			}
+			var invalidated []pendingInvalidation
 			rs := p.responses[key]
 			if len(rs) < http1PipelineLimit && p.responseCount < http1ConnectionLimit && p.responseBytes+int64(len(raw)) <= 8<<20 {
 				p.responseBytes += int64(len(raw))
 				p.responseCount++
 				p.responses[key] = append(rs, responseData{raw: raw, observed: observed, status: resp.StatusCode, truncated: truncated, incomplete: e != nil || incomplete})
 			} else {
-				p.loseHTTP1PairingLocked(key, "response_queue_limit")
+				invalidated = p.loseHTTP1PairingLocked(key, "response_queue_limit")
 				p.s.mu.Lock()
 				p.s.stats.QueueDropped++
 				p.s.mu.Unlock()
 			}
 			p.mu.Unlock()
+			p.flushInvalidations(invalidated)
 			if stopAfter {
 				return
 			}
@@ -233,20 +232,22 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 			}
 			// Publish the method before reading the request body. Responses can
 			// run on another packet stream, and HEAD framing needs this method.
+			var invalidatedMethods []pendingInvalidation
 			p.mu.Lock()
 			methods := p.requestMethods[key]
 			if len(p.responses[key]) == 0 && p.http1PairingLossLocked(key) == "" {
 				switch {
 				case len(methods) >= http1PipelineLimit:
-					p.loseHTTP1PairingLocked(key, "pipeline_limit")
+					invalidatedMethods = p.loseHTTP1PairingLocked(key, "pipeline_limit")
 				case len(methods) == 0 && len(p.requestMethods) >= http1ConnectionLimit:
-					p.loseHTTP1PairingLocked(key, "method_queue_limit")
+					invalidatedMethods = p.loseHTTP1PairingLocked(key, "method_queue_limit")
 				default:
 					p.requestMethods[key] = append(methods, req.Method)
-					p.signalRequestLocked()
+					p.signalRequestKeyLocked(key)
 				}
 			}
 			p.mu.Unlock()
+			p.flushInvalidations(invalidatedMethods)
 			bodyLen, e := io.Copy(io.Discard, io.LimitReader(req.Body, int64(p.s.requestLimit())+1))
 			if closeErr := req.Body.Close(); e == nil {
 				e = closeErr
@@ -288,13 +289,14 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				}
 				return
 			}
+			var invalidated []pendingInvalidation
 			q, rs := p.pending[key], p.responses[key]
 			if p.http1PairingLossLocked(key) == "" {
 				switch {
 				case len(q) >= http1PipelineLimit:
-					p.loseHTTP1PairingLocked(key, "pipeline_limit")
+					invalidated = p.loseHTTP1PairingLocked(key, "pipeline_limit")
 				case len(q) == 0 && len(rs) == 0 && len(p.pending) >= http1ConnectionLimit:
-					p.loseHTTP1PairingLocked(key, "pending_connection_limit")
+					invalidated = p.loseHTTP1PairingLocked(key, "pending_connection_limit")
 				}
 			}
 			if reason := p.http1PairingLossLocked(key); reason != "" {
@@ -315,16 +317,20 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				t.Truncated = t.Truncated || rd.truncated
 				t.Incomplete = t.Incomplete || rd.incomplete
 			} else {
-				// Park the request before p.mu is released: a response that
-				// pops this FIFO entry must find it parked or already spilled.
+				// Park the request in memory (or mark any evictions as in-flight
+				// spills) before p.mu is released, then perform SQLite spills
+				// outside both p.mu and requestCache.mu.
 				p.pending[key] = append(q, Transaction{ID: t.ID, Time: t.Time, Method: t.Method, Source: t.Source, Client: t.Client, Connection: t.Connection, PID: t.PID, Host: t.Host})
-				if err := p.s.parkPending(parked); err != nil {
+				spills := p.s.parkPendingExtract(parked)
+				p.mu.Unlock()
+				p.flushInvalidations(invalidated)
+				if err := p.s.finishPendingSpills(spills); err != nil {
 					p.s.fail(err)
 				}
-				p.mu.Unlock()
 				continue
 			}
 			p.mu.Unlock()
+			p.flushInvalidations(invalidated)
 			if err := p.s.save(t); err != nil {
 				p.s.fail(err)
 			}
@@ -392,26 +398,51 @@ func boundedHeader(br *bufio.Reader) bool {
 
 // Packet directions are parsed concurrently. Allow the request header to arrive
 // before choosing response body framing, while bounding waits for orphan data.
-func (p *HTTPProcessor) responseRequest(key string) *http.Request {
-	deadline := time.NewTimer(100 * time.Millisecond)
-	defer deadline.Stop()
+func (p *HTTPProcessor) responseRequest(key string, stream *queuedStream) *http.Request {
+	var ctxDone <-chan struct{}
+	if stream != nil && stream.ctx != nil {
+		ctxDone = stream.ctx.Done()
+	}
+	var deadline *time.Timer
 	for {
 		p.mu.Lock()
-		methods := p.requestMethods[key]
-		ready := p.requestReady
 		if p.http1PairingLossLocked(key) != "" {
 			p.mu.Unlock()
 			return nil
 		}
-		if len(methods) > 0 {
+		if methods := p.requestMethods[key]; len(methods) > 0 {
 			method := methods[0]
 			p.mu.Unlock()
 			return &http.Request{Method: method}
 		}
+		if p.requestWaiters == nil {
+			p.requestWaiters = make(map[string]chan struct{})
+		}
+		ready := p.requestWaiters[key]
+		if ready == nil {
+			ready = make(chan struct{})
+			p.requestWaiters[key] = ready
+		}
 		p.mu.Unlock()
+		if deadline == nil {
+			deadline = time.NewTimer(100 * time.Millisecond)
+			defer deadline.Stop()
+		}
 		select {
 		case <-ready:
+		case <-ctxDone:
+			p.mu.Lock()
+			if p.requestWaiters[key] == ready {
+				delete(p.requestWaiters, key)
+			}
+			p.mu.Unlock()
+			return nil
 		case <-deadline.C:
+			p.mu.Lock()
+			if p.requestWaiters[key] == ready {
+				delete(p.requestWaiters, key)
+			}
+			p.mu.Unlock()
 			return nil
 		}
 	}

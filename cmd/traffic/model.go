@@ -45,6 +45,16 @@ type Store struct {
 	rawEvidencePending      atomic.Uint64
 	rawEvidenceHighWater    atomic.Uint64
 	rawEvidenceQueueDropped atomic.Uint64
+	tlsDropped              atomic.Uint64
+	evidenceWrittenBytes    atomic.Int64
+	packetQueuePendingBytes atomic.Int64
+	lastDiskWalkNano        atomic.Int64
+}
+
+func (s *Store) noteTLSDropped(delta uint64) {
+	if s != nil && delta > 0 {
+		s.tlsDropped.Add(delta)
+	}
 }
 
 func (s *Store) notePacketPoll(t time.Time) {
@@ -110,6 +120,9 @@ func (s *Store) syncAtomicStatsLocked() {
 	s.stats.RawEvidencePendingBytes = s.rawEvidencePendingBytes()
 	s.stats.RawEvidenceHighWaterBytes = max(s.stats.RawEvidenceHighWaterBytes, s.stats.RawEvidencePendingBytes, s.rawEvidenceHighWater.Load())
 	s.stats.QueueDropped = s.rawEvidenceQueueDropped.Load()
+	if dropped := s.tlsDropped.Swap(0); dropped > 0 {
+		s.stats.TLSDropped += dropped
+	}
 	if n := s.packetCount.Load(); n > s.stats.Packets {
 		s.stats.Packets = n
 	}

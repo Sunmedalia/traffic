@@ -245,7 +245,7 @@ func (m *tuiModel) load() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(rootCtx, 3*time.Second)
 		defer cancel()
-		fresh, err := openStore(store.dir)
+		fresh, err := openStoreSingle(store.dir)
 		if err != nil {
 			return tuiLoaded{Version: version, Err: err}
 		}

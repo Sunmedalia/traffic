@@ -93,7 +93,7 @@ func (m *tuiModel) updateExport(msg tea.KeyPressMsg) tea.Cmd {
 		dir, id := m.store.dir, e.id
 		return func() tea.Msg {
 			// A fresh reader sees the currently published analysis generation.
-			store, err := openStore(dir)
+			store, err := openStoreSingle(dir)
 			if err != nil {
 				return tuiExported{ID: id, Err: err}
 			}

@@ -137,6 +137,20 @@ type evidenceWriterConfig struct {
 	timeout              time.Duration
 }
 
+func scaledGlobalEvidenceDataBudget() uint64 {
+	if collectorMemoryMiB <= 0 {
+		return evidenceDefaultGlobalDataBudget
+	}
+	budget := (uint64(collectorMemoryMiB) << 20) / 8
+	if budget < 4<<20 {
+		budget = 4 << 20
+	}
+	if budget > evidenceDefaultGlobalDataBudget {
+		budget = evidenceDefaultGlobalDataBudget
+	}
+	return budget
+}
+
 func defaultEvidenceWriterConfig(policy evidenceBackpressurePolicy) evidenceWriterConfig {
 	if policy == "" {
 		policy = evidenceBackpressureStrict
@@ -147,9 +161,25 @@ func defaultEvidenceWriterConfig(policy evidenceBackpressurePolicy) evidenceWrit
 		controlBudget:        evidenceDefaultControlBudget,
 		dataSlots:            evidenceDefaultDataSlots,
 		controlSlots:         evidenceDefaultControlSlots,
-		globalDataBudget:     evidenceDefaultGlobalDataBudget,
+		globalDataBudget:     scaledGlobalEvidenceDataBudget(),
 		globalControlReserve: evidenceDefaultGlobalControlReserve,
 		timeout:              drainTimeout,
+	}
+}
+
+type evidenceNotice struct {
+	reason  string
+	unit    string
+	count   uint64
+	failErr error
+}
+
+func (w *evidenceWriter) emitNotice(n evidenceNotice) {
+	if n.reason != "" && n.count > 0 {
+		w.store.gap(w.backend, "", n.reason, n.unit, n.count)
+	}
+	if n.failErr != nil {
+		w.store.fail(n.failErr)
 	}
 }
 
@@ -165,6 +195,7 @@ type evidenceWriter struct {
 	globalDataBudget     uint64
 	globalControlReserve uint64
 	queue                chan evidenceItem
+	wakeFlush            chan struct{}
 	done                 chan struct{}
 	mu                   sync.Mutex
 	closeOnce            sync.Once
@@ -174,6 +205,8 @@ type evidenceWriter struct {
 	controlPending       int
 	dataQueued           int
 	controlQueued        int
+	dataPendingApprox    atomic.Int64
+	dataQueuedApprox     atomic.Int64
 	shedding             bool
 	congested            atomic.Bool
 	failed               atomic.Bool
@@ -181,6 +214,32 @@ type evidenceWriter struct {
 	reportedShed         uint64
 	err                  error
 	timeout              time.Duration
+}
+
+func (w *evidenceWriter) signalFlush() {
+	if w.wakeFlush == nil {
+		return
+	}
+	select {
+	case w.wakeFlush <- struct{}{}:
+	default:
+	}
+}
+
+// hasFastHeadroom reports whether a drop-mode data event with lower bound
+// minSize clearly fits without entering the double-lock preflight path.
+func (w *evidenceWriter) hasFastHeadroom(minSize int) bool {
+	if w == nil || w.policy != evidenceBackpressureDrop || w.congested.Load() || w.failed.Load() {
+		return false
+	}
+	if minSize > evidenceMaxRecordBytes || minSize > w.dataBudget/2 {
+		return false
+	}
+	if w.dataPendingApprox.Load()+int64(minSize) > int64(w.dataBudget/2) || w.dataQueuedApprox.Load()+1 >= int64(max(1, w.dataSlots/2)) {
+		return false
+	}
+	pending := evidencePending(w.store.rawEvidencePending.Load())
+	return pending.data()+uint64(minSize) <= w.globalDataBudget/2
 }
 
 func newEvidenceWriter(s *Store, sink evidenceSink, backend string) *evidenceWriter {
@@ -236,6 +295,7 @@ func newEvidenceWriterWithConfig(s *Store, sink evidenceSink, backend string, cf
 		globalDataBudget:     cfg.globalDataBudget,
 		globalControlReserve: cfg.globalControlReserve,
 		queue:                make(chan evidenceItem, queueCap),
+		wakeFlush:            make(chan struct{}, 1),
 		done:                 make(chan struct{}),
 		timeout:              cfg.timeout,
 	}
@@ -332,9 +392,17 @@ func (w *evidenceWriter) enqueueLocked(data []byte, control, owned bool) {
 	if control {
 		w.controlPending += len(data)
 		w.controlQueued++
+		if w.controlPending >= max(1, w.controlBudget/2) || w.controlQueued >= max(1, w.controlSlots/2) {
+			w.signalFlush()
+		}
 	} else {
 		w.dataPending += len(data)
 		w.dataQueued++
+		w.dataPendingApprox.Store(int64(w.dataPending))
+		w.dataQueuedApprox.Store(int64(w.dataQueued))
+		if w.dataPending >= max(1, w.dataBudget/2) || w.dataQueued >= max(1, w.dataSlots/2) {
+			w.signalFlush()
+		}
 	}
 	w.queue <- evidenceItem{data: data, control: control}
 }
@@ -368,39 +436,40 @@ func (w *evidenceWriter) enqueueStrictLocked(data []byte, control, owned bool) (
 
 // Callers of the owned write methods relinquish their buffers on entry.
 func (w *evidenceWriter) writeOwnedControl(data []byte) error {
-	return w.writeControlWithOwnership(data, true)
+	notice, err := w.writeControlNoEmit(data, true)
+	w.emitNotice(notice)
+	return err
 }
 
 func (w *evidenceWriter) writeControl(data []byte) error {
-	return w.writeControlWithOwnership(data, false)
+	notice, err := w.writeControlNoEmit(data, false)
+	w.emitNotice(notice)
+	return err
 }
 
-func (w *evidenceWriter) writeControlWithOwnership(data []byte, owned bool) error {
+func (w *evidenceWriter) writeControlNoEmit(data []byte, owned bool) (evidenceNotice, error) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		return io.ErrClosedPipe
+		return evidenceNotice{}, io.ErrClosedPipe
 	}
 	if w.err != nil {
 		err := w.err
 		w.mu.Unlock()
-		return err
+		return evidenceNotice{}, err
 	}
 	if w.policy != evidenceBackpressureDrop {
 		reason, err := w.enqueueStrictLocked(data, true, owned)
 		w.mu.Unlock()
 		if err != nil {
-			w.store.gap(w.backend, "", reason, "writes", 1)
-			w.store.fail(err)
+			return evidenceNotice{reason: reason, unit: "writes", count: 1, failErr: err}, err
 		}
-		return err
+		return evidenceNotice{}, nil
 	}
 	if len(data) > evidenceMaxRecordBytes || len(data) > w.controlBudget || w.controlPending+len(data) > w.controlBudget || w.controlQueued >= w.controlSlots {
 		w.setFailureLocked(errEvidenceControlOverflow)
 		w.mu.Unlock()
-		w.store.gap(w.backend, "", "evidence_control_overflow", "writes", 1)
-		w.store.fail(errEvidenceControlOverflow)
-		return errEvidenceControlOverflow
+		return evidenceNotice{reason: "evidence_control_overflow", unit: "writes", count: 1, failErr: errEvidenceControlOverflow}, errEvidenceControlOverflow
 	}
 	for {
 		pending := evidencePending(w.store.rawEvidencePending.Load())
@@ -409,9 +478,7 @@ func (w *evidenceWriter) writeControlWithOwnership(data []byte, owned bool) erro
 			pending.data()+control > w.globalDataBudget+w.globalControlReserve {
 			w.setFailureLocked(errEvidenceControlOverflow)
 			w.mu.Unlock()
-			w.store.gap(w.backend, "", "evidence_control_overflow", "writes", 1)
-			w.store.fail(errEvidenceControlOverflow)
-			return errEvidenceControlOverflow
+			return evidenceNotice{reason: "evidence_control_overflow", unit: "writes", count: 1, failErr: errEvidenceControlOverflow}, errEvidenceControlOverflow
 		}
 		if w.store.reserveEvidence(pending, pending.data(), control) {
 			break
@@ -419,7 +486,7 @@ func (w *evidenceWriter) writeControlWithOwnership(data []byte, owned bool) erro
 	}
 	w.enqueueLocked(data, true, owned)
 	w.mu.Unlock()
-	return nil
+	return evidenceNotice{}, nil
 }
 
 // dataDropLocked checks the data budget without reserving any bytes. An
@@ -430,10 +497,12 @@ func (w *evidenceWriter) dataDropLocked(size int, pending evidencePending) (shed
 		if w.dataPending > w.dataBudget/2 || w.dataQueued > w.dataSlots/2 {
 			w.shedding = true
 			w.congested.Store(true)
+			w.signalFlush()
 		}
 		return true, w.noteShedLocked(started)
 	}
 	if w.shedding && !w.dataDrainedLocked(pending.data()) {
+		w.signalFlush()
 		return true, w.noteShedLocked(false)
 	}
 	if w.dataPending+size > w.dataBudget || w.dataQueued >= w.dataSlots ||
@@ -442,6 +511,7 @@ func (w *evidenceWriter) dataDropLocked(size int, pending evidencePending) (shed
 		started := !w.shedding
 		w.shedding = true
 		w.congested.Store(true)
+		w.signalFlush()
 		return true, w.noteShedLocked(started)
 	}
 	return false, 0
@@ -450,22 +520,29 @@ func (w *evidenceWriter) dataDropLocked(size int, pending evidencePending) (shed
 // shedBeforeEncoding checks a lower bound. Exact encoded sizes are still
 // checked at commit, when other writers may have changed the global budget.
 func (w *evidenceWriter) shedBeforeEncoding(minSize int) (bool, error) {
+	shed, notice, err := w.shedBeforeEncodingNoEmit(minSize)
+	w.emitNotice(notice)
+	return shed, err
+}
+
+func (w *evidenceWriter) shedBeforeEncodingNoEmit(minSize int) (bool, evidenceNotice, error) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		return false, io.ErrClosedPipe
+		return false, evidenceNotice{}, io.ErrClosedPipe
 	}
 	if w.err != nil || w.policy != evidenceBackpressureDrop {
 		err := w.err
 		w.mu.Unlock()
-		return false, err
+		return false, evidenceNotice{}, err
 	}
 	shed, delta := w.dataDropLocked(minSize, evidencePending(w.store.rawEvidencePending.Load()))
 	w.mu.Unlock()
+	var notice evidenceNotice
 	if delta > 0 {
-		w.store.gap(w.backend, "", "evidence_queue_shed", "events", delta)
+		notice = evidenceNotice{reason: "evidence_queue_shed", unit: "events", count: delta}
 	}
-	return shed, nil
+	return shed, notice, nil
 }
 
 func (w *evidenceWriter) checkAndReserveDataDropLocked(lossData, eventData []byte, owned bool) (accepted bool, gapDelta uint64, controlErr error) {
@@ -497,60 +574,67 @@ func (w *evidenceWriter) checkAndReserveDataDropLocked(lossData, eventData []byt
 }
 
 func (w *evidenceWriter) writeData(data []byte) (bool, error) {
-	return w.writeDataWithOwnership(data, false)
+	accepted, notice, err := w.writeDataNoEmit(data, false)
+	w.emitNotice(notice)
+	return accepted, err
 }
 
 func (w *evidenceWriter) writeOwnedData(data []byte) (bool, error) {
-	return w.writeDataWithOwnership(data, true)
+	accepted, notice, err := w.writeDataNoEmit(data, true)
+	w.emitNotice(notice)
+	return accepted, err
 }
 
-func (w *evidenceWriter) writeDataWithOwnership(data []byte, owned bool) (bool, error) {
+func (w *evidenceWriter) writeDataNoEmit(data []byte, owned bool) (bool, evidenceNotice, error) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		return false, io.ErrClosedPipe
+		return false, evidenceNotice{}, io.ErrClosedPipe
 	}
 	if w.err != nil {
 		err := w.err
 		w.mu.Unlock()
-		return false, err
+		return false, evidenceNotice{}, err
 	}
 	if w.policy != evidenceBackpressureDrop {
 		reason, err := w.enqueueStrictLocked(data, false, owned)
 		w.mu.Unlock()
 		if err != nil {
-			w.store.gap(w.backend, "", reason, "writes", 1)
-			w.store.fail(err)
-			return false, err
+			return false, evidenceNotice{reason: reason, unit: "writes", count: 1, failErr: err}, err
 		}
-		return true, nil
+		return true, evidenceNotice{}, nil
 	}
 	accepted, gapDelta, controlErr := w.checkAndReserveDataDropLocked(nil, data, owned)
 	w.mu.Unlock()
 	if controlErr != nil {
-		w.store.gap(w.backend, "", "evidence_control_overflow", "writes", 1)
-		w.store.fail(controlErr)
-		return false, controlErr
+		return false, evidenceNotice{reason: "evidence_control_overflow", unit: "writes", count: 1, failErr: controlErr}, controlErr
 	}
+	var notice evidenceNotice
 	if gapDelta > 0 {
-		w.store.gap(w.backend, "", "evidence_queue_shed", "events", gapDelta)
+		notice = evidenceNotice{reason: "evidence_queue_shed", unit: "events", count: gapDelta}
 	}
-	return accepted, nil
+	return accepted, notice, nil
 }
 
 // writeOwnedRecoveryAndData atomically enqueues a preceding loss control record and
 // the recovered data event into the same FIFO queue once the data budget can
 // accept the event, preventing any post-gap data from overtaking its loss marker.
 func (w *evidenceWriter) writeOwnedRecoveryAndData(lossData, eventData []byte) (bool, error) {
+	accepted, notice, err := w.writeOwnedRecoveryAndDataNoEmit(lossData, eventData)
+	w.emitNotice(notice)
+	return accepted, err
+}
+
+func (w *evidenceWriter) writeOwnedRecoveryAndDataNoEmit(lossData, eventData []byte) (bool, evidenceNotice, error) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		return false, io.ErrClosedPipe
+		return false, evidenceNotice{}, io.ErrClosedPipe
 	}
 	if w.err != nil {
 		err := w.err
 		w.mu.Unlock()
-		return false, err
+		return false, evidenceNotice{}, err
 	}
 	if w.policy != evidenceBackpressureDrop {
 		reason, err := w.enqueueStrictLocked(lossData, true, true)
@@ -559,23 +643,20 @@ func (w *evidenceWriter) writeOwnedRecoveryAndData(lossData, eventData []byte) (
 		}
 		w.mu.Unlock()
 		if err != nil {
-			w.store.gap(w.backend, "", reason, "writes", 1)
-			w.store.fail(err)
-			return false, err
+			return false, evidenceNotice{reason: reason, unit: "writes", count: 1, failErr: err}, err
 		}
-		return true, nil
+		return true, evidenceNotice{}, nil
 	}
 	accepted, gapDelta, controlErr := w.checkAndReserveDataDropLocked(lossData, eventData, true)
 	w.mu.Unlock()
 	if controlErr != nil {
-		w.store.gap(w.backend, "", "evidence_control_overflow", "writes", 1)
-		w.store.fail(controlErr)
-		return false, controlErr
+		return false, evidenceNotice{reason: "evidence_control_overflow", unit: "writes", count: 1, failErr: controlErr}, controlErr
 	}
+	var notice evidenceNotice
 	if gapDelta > 0 {
-		w.store.gap(w.backend, "", "evidence_queue_shed", "events", gapDelta)
+		notice = evidenceNotice{reason: "evidence_queue_shed", unit: "events", count: gapDelta}
 	}
-	return accepted, nil
+	return accepted, notice, nil
 }
 
 func (w *evidenceWriter) release(dataBytes, controlBytes, dataItems, controlItems int) {
@@ -588,6 +669,8 @@ func (w *evidenceWriter) release(dataBytes, controlBytes, dataItems, controlItem
 	w.controlPending -= controlBytes
 	w.dataQueued -= dataItems
 	w.controlQueued -= controlItems
+	w.dataPendingApprox.Store(int64(w.dataPending))
+	w.dataQueuedApprox.Store(int64(w.dataQueued))
 	for {
 		pending := evidencePending(w.store.rawEvidencePending.Load())
 		data := pending.data() - min(pending.data(), uint64(dataBytes))
@@ -695,10 +778,19 @@ func (w *evidenceWriter) run() {
 				bufferedData += len(item.data)
 				bufferedDataItems++
 			}
-			if bufferedData+bufferedControl >= evidenceBufferSize || (len(w.queue) == 0 && w.congested.Load()) {
+			if bufferedData+bufferedControl >= evidenceBufferSize ||
+				bufferedDataItems >= max(1, w.dataSlots/2) ||
+				bufferedControlItems >= max(1, w.controlSlots/2) ||
+				bufferedData >= max(1, w.dataBudget/2) ||
+				bufferedControl >= max(1, w.controlBudget/2) ||
+				(len(w.queue) == 0 && w.congested.Load()) {
 				if runErr = flush(); runErr != nil {
 					return
 				}
+			}
+		case <-w.wakeFlush:
+			if runErr = flush(); runErr != nil {
+				return
 			}
 		case <-ticker.C:
 			w.flushShedGap()

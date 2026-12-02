@@ -101,14 +101,21 @@ func (f *streamFactory) assemble(assembler *tcpassembly.Assembler, n gopacket.Fl
 		if !tcp.SYN && len(tcp.Payload) == 0 {
 			return
 		}
-		if len(f.directions) >= f.directionLimit() && at.Sub(f.directionSweep) >= time.Second {
+		limit := f.directionLimit()
+		if len(f.directions) >= limit && (f.directionSweep.IsZero() || at.Sub(f.directionSweep) >= time.Second) {
 			// Directions idle for a second, mostly unanswered SYNs, make
 			// room. One sweep per second keeps a flood from rescanning
 			// the whole table for every packet.
 			f.directionSweep = at
 			f.evictIdle(assembler, at.Add(-time.Second))
 		}
-		if len(f.directions) >= f.directionLimit() {
+		// Reserve the top eighth of a normal direction table for payload-carrying
+		// streams so a same-second SYN flood cannot crowd out real HTTP traffic.
+		if len(tcp.Payload) == 0 && limit >= 8 && len(f.directions) >= limit*7/8 {
+			f.rejected++
+			return
+		}
+		if len(f.directions) >= limit {
 			// Reject before tcpassembly allocates a connection, even if
 			// thousands of new directions share the same timestamp.
 			f.rejected++
@@ -341,7 +348,7 @@ func replayPacketFiles(ctx context.Context, s *Store, p *HTTPProcessor, paths []
 				file.Close()
 				return err
 			}
-			data, ci, err := reader.ReadPacketData()
+			data, ci, err := reader.ZeroCopyReadPacketData()
 			if err == io.EOF {
 				break
 			}

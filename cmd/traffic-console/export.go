@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -76,18 +78,22 @@ func prepareEvidence(ctx context.Context, s *Store, t Transaction, b []byte) (*p
 	}()
 
 	if analysisExists(s.dir) {
-		fresh, err := openStore(s.dir)
-		if err != nil {
-			return nil, err
-		}
-		p.ownedStore = fresh
-		p.store = fresh
-		if err = fresh.db.QueryRowContext(ctx, "SELECT data FROM records WHERE id=?", t.ID).Scan(&p.raw); err != nil {
-			return nil, err
-		}
-		p.t = Transaction{}
-		if err = json.Unmarshal(p.raw, &p.t); err != nil {
-			return nil, err
+		currentPath, pathErr := analysisDatabasePath(s.dir)
+		canReuse := pathErr == nil && s != nil && s.reader && s.db != nil && s.analysis != nil && s.analysisPath == currentPath && len(b) > 0 && t.ID != ""
+		if !canReuse {
+			fresh, err := openStoreSingle(s.dir)
+			if err != nil {
+				return nil, err
+			}
+			p.ownedStore = fresh
+			p.store = fresh
+			if err = fresh.db.QueryRowContext(ctx, "SELECT data FROM records WHERE id=?", t.ID).Scan(&p.raw); err != nil {
+				return nil, err
+			}
+			p.t = Transaction{}
+			if err = json.Unmarshal(p.raw, &p.t); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -185,7 +191,10 @@ func prepareEvidence(ctx context.Context, s *Store, t Transaction, b []byte) (*p
 	remote, remoteErr := netip.ParseAddrPort(peer)
 	local, localErr := netip.ParseAddrPort(p.t.LocalEndpoint)
 	p.hasEndpoints = remoteErr == nil && localErr == nil && remote.Port() != 0 && local.Port() != 0
-	p.remote, p.local = remote, local
+	if p.hasEndpoints {
+		p.remote = netip.AddrPortFrom(remote.Addr().WithZone("").Unmap(), remote.Port())
+		p.local = netip.AddrPortFrom(local.Addr().WithZone("").Unmap(), local.Port())
+	}
 	p.first, p.last = p.t.Time.Add(-time.Minute), p.t.Time.Add(time.Minute)
 	p.packetSource, p.hasPacketSource = strings.CutPrefix(p.t.Source, "pcap:")
 	packetScope := "TCP connection endpoints within 60 seconds of transaction time; may include other transactions or reused connections with the same endpoints"
@@ -273,53 +282,85 @@ func (p *preparedEvidence) writeTo(ctx context.Context, dst io.Writer) error {
 		}
 	}
 	if p.hasEndpoints && len(p.packetFiles) > 0 {
-		// Pre-peek the first packet timestamp of candidate segments so segments
-		// completely outside [first, last] (with a small margin for clock skew /
-		// multi-core reordering) are skipped without full packet decoding.
-		// Unreadable or header-corrupt segments (ok == false) are never skipped.
+		// Group candidate segments by capture interface group and lazily peek
+		// first-packet timestamps using binary search on large groups so
+		// exporting one incident opens O(log N) segments instead of all N.
 		const pcapPruneMargin = 5 * time.Second
-		candidates := make([]int, 0, len(p.packetFiles))
+		type segGroup struct {
+			name    string
+			indices []int
+		}
+		var groups []segGroup
 		for i, name := range p.packetFiles {
-			if p.hasPacketSource && filepath.Base(session.PacketSegmentGroup(name)) != p.packetSource {
+			group := session.PacketSegmentGroup(name)
+			if p.hasPacketSource && filepath.Base(group) != p.packetSource {
 				continue
 			}
-			candidates = append(candidates, i)
+			if len(groups) == 0 || groups[len(groups)-1].name != group {
+				groups = append(groups, segGroup{name: group})
+			}
+			groups[len(groups)-1].indices = append(groups[len(groups)-1].indices, i)
 		}
 		type segStart struct {
-			at time.Time
-			ok bool
+			at     time.Time
+			ok     bool
+			loaded bool
 		}
-		starts := make([]segStart, len(candidates))
-		for ci, idx := range candidates {
-			if err := ctx.Err(); err != nil {
-				return err
+		windowStart := p.first.Add(-pcapPruneMargin)
+		windowEnd := p.last.Add(pcapPruneMargin)
+		for _, grp := range groups {
+			n := len(grp.indices)
+			starts := make([]segStart, n)
+			peek := func(pos int) (time.Time, bool) {
+				if !starts[pos].loaded {
+					at, ok := packetSegmentFirstTime(p.store.dir, p.packetFiles[grp.indices[pos]])
+					starts[pos] = segStart{at: at, ok: ok, loaded: true}
+				}
+				return starts[pos].at, starts[pos].ok
 			}
-			at, ok := packetSegmentFirstTime(p.store.dir, p.packetFiles[idx])
-			starts[ci] = segStart{at: at, ok: ok}
-		}
-		for ci, idx := range candidates {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			name := p.packetFiles[idx]
-			if starts[ci].ok && starts[ci].at.After(p.last.Add(pcapPruneMargin)) {
-				continue
-			}
-			if starts[ci].ok && ci+1 < len(candidates) {
-				nextIdx := candidates[ci+1]
-				if session.PacketSegmentGroup(p.packetFiles[nextIdx]) == session.PacketSegmentGroup(name) && starts[ci+1].ok && starts[ci+1].at.Before(p.first.Add(-pcapPruneMargin)) {
-					continue
+			startPos := 0
+			if n > 4 {
+				corrupt := false
+				firstInOrAfter := sort.Search(n, func(pos int) bool {
+					at, ok := peek(pos)
+					if !ok {
+						corrupt = true
+						return true
+					}
+					return !at.Before(windowStart)
+				})
+				if !corrupt && firstInOrAfter > 1 {
+					// Keep the segment immediately preceding firstInOrAfter because
+					// its packets can span across windowStart.
+					startPos = firstInOrAfter - 1
 				}
 			}
-			entry, digest, truncated, err := exportPacketSegment(ctx, z, p.store.dir, name, p.remote, p.local, p.first, p.last, lastPacketSegment(p.packetFiles, idx))
-			if err != nil {
-				return err
-			}
-			if truncated {
-				truncatedFiles = append(truncatedFiles, filepath.ToSlash(entry))
-			}
-			if digest != "" {
-				hashes[entry] = digest
+			for pos := startPos; pos < n; pos++ {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				at, ok := peek(pos)
+				if ok && at.After(windowEnd) {
+					break
+				}
+				if ok && pos+1 < n {
+					nextAt, nextOK := peek(pos + 1)
+					if nextOK && nextAt.Before(windowStart) {
+						continue
+					}
+				}
+				idx := grp.indices[pos]
+				name := p.packetFiles[idx]
+				entry, digest, truncated, err := exportPacketSegment(ctx, z, p.store.dir, name, p.remote, p.local, p.first, p.last, lastPacketSegment(p.packetFiles, idx))
+				if err != nil {
+					return err
+				}
+				if truncated {
+					truncatedFiles = append(truncatedFiles, filepath.ToSlash(entry))
+				}
+				if digest != "" {
+					hashes[entry] = digest
+				}
 			}
 		}
 	}
@@ -448,13 +489,15 @@ func exportPacketSegment(ctx context.Context, z *evidenceZip, dir, path string, 
 	hash := sha256.New()
 	var writer *pcapgo.Writer
 	interfaceIndex := -1
+	const segmentEndMargin = 5 * time.Second
+	cutoff := last.Add(segmentEndMargin)
 	for packets := 0; ; packets++ {
 		if packets&255 == 0 {
 			if err = ctx.Err(); err != nil {
 				return entry, "", false, err
 			}
 		}
-		data, ci, readErr := reader.ReadPacketData()
+		data, ci, readErr := reader.ZeroCopyReadPacketData()
 		if readErr == io.EOF {
 			break
 		}
@@ -469,6 +512,9 @@ func exportPacketSegment(ctx context.Context, z *evidenceZip, dir, path string, 
 			interfaceIndex = ci.InterfaceIndex
 		} else if ci.InterfaceIndex != interfaceIndex {
 			return entry, "", false, fmt.Errorf("%s: import multi-interface PCAPNG before export", entry)
+		}
+		if ci.Timestamp.After(cutoff) {
+			break
 		}
 		if ci.Timestamp.Before(first) || ci.Timestamp.After(last) || !matchesConnection(data, reader.Link, remote, local) {
 			continue
@@ -494,7 +540,159 @@ func exportPacketSegment(ctx context.Context, z *evidenceZip, dir, path string, 
 	return
 }
 
+func isExportUDPTunnelPort(src, dst uint16) bool {
+	for _, port := range [2]uint16{src, dst} {
+		switch port {
+		case 1701, 2152, 4500, 4789, 4790, 6081, 6343, 6635:
+			return true
+		}
+	}
+	return false
+}
+
+// matchesConnectionFast checks Ethernet/VLAN/LinuxSLL/LinuxSLL2/Loopback/Raw
+// IPv4/IPv6+TCP 4-tuples directly in place without allocating gopacket layers.
+// Returns decided=false for unknown link types, IPv4 fragments, IPv6 extension
+// headers, or tunneled packets so the caller falls back to packetio.Decode.
+func matchesConnectionFast(data []byte, link uint32, remote, local netip.AddrPort) (matched, decided bool) {
+	var etherType uint16
+	var off int
+	switch link {
+	case uint32(layers.LinkTypeEthernet):
+		if len(data) < 14 {
+			return false, false
+		}
+		etherType = binary.BigEndian.Uint16(data[12:14])
+		off = 14
+		for hops := 0; hops < 2 && (etherType == 0x8100 || etherType == 0x88a8 || etherType == 0x9100); hops++ {
+			if len(data) < off+4 {
+				return false, false
+			}
+			etherType = binary.BigEndian.Uint16(data[off+2 : off+4])
+			off += 4
+		}
+	case uint32(layers.LinkTypeLinuxSLL):
+		if len(data) < 16 {
+			return false, false
+		}
+		etherType = binary.BigEndian.Uint16(data[14:16])
+		off = 16
+	case packetio.LinuxSLL2:
+		if len(data) < 20 {
+			return false, false
+		}
+		etherType = binary.BigEndian.Uint16(data[0:2])
+		off = 20
+	case uint32(layers.LinkTypeNull), uint32(layers.LinkTypeLoop):
+		if len(data) < 4 {
+			return false, false
+		}
+		famLE := binary.LittleEndian.Uint32(data[:4])
+		famBE := binary.BigEndian.Uint32(data[:4])
+		switch {
+		case famLE == 2 || famBE == 2:
+			etherType = 0x0800
+		case famLE == 10 || famLE == 24 || famLE == 28 || famLE == 30 || famBE == 10 || famBE == 24 || famBE == 28 || famBE == 30:
+			etherType = 0x86dd
+		default:
+			return false, false
+		}
+		off = 4
+	case uint32(layers.LinkTypeRaw):
+		if len(data) < 1 {
+			return false, false
+		}
+		switch data[0] >> 4 {
+		case 4:
+			etherType = 0x0800
+		case 6:
+			etherType = 0x86dd
+		default:
+			return false, false
+		}
+		off = 0
+	default:
+		return false, false
+	}
+
+	ip := data[off:]
+	switch etherType {
+	case 0x0806: // ARP
+		return false, true
+	case 0x0800: // IPv4
+		if len(ip) < 20 || ip[0]>>4 != 4 {
+			return false, false
+		}
+		ihl := int(ip[0]&0x0f) * 4
+		if ihl < 20 || len(ip) < ihl {
+			return false, false
+		}
+		if binary.BigEndian.Uint16(ip[6:8])&0x3fff != 0 {
+			return false, false
+		}
+		switch ip[9] {
+		case 6: // TCP
+			if len(ip) < ihl+4 {
+				return false, false
+			}
+			srcPort := binary.BigEndian.Uint16(ip[ihl : ihl+2])
+			dstPort := binary.BigEndian.Uint16(ip[ihl+2 : ihl+4])
+			if !((srcPort == remote.Port() && dstPort == local.Port()) || (srcPort == local.Port() && dstPort == remote.Port())) {
+				return false, true
+			}
+			var s4, d4 [4]byte
+			copy(s4[:], ip[12:16])
+			copy(d4[:], ip[16:20])
+			source := netip.AddrPortFrom(netip.AddrFrom4(s4), srcPort)
+			destination := netip.AddrPortFrom(netip.AddrFrom4(d4), dstPort)
+			return (source == remote && destination == local) || (source == local && destination == remote), true
+		case 1, 2: // ICMP, IGMP
+			return false, true
+		case 17: // UDP
+			if len(ip) >= ihl+4 && !isExportUDPTunnelPort(binary.BigEndian.Uint16(ip[ihl:ihl+2]), binary.BigEndian.Uint16(ip[ihl+2:ihl+4])) {
+				return false, true
+			}
+		}
+		return false, false
+	case 0x86dd: // IPv6
+		if len(ip) < 40 || ip[0]>>4 != 6 {
+			return false, false
+		}
+		switch ip[6] {
+		case 6: // TCP
+			if len(ip) < 44 {
+				return false, false
+			}
+			srcPort := binary.BigEndian.Uint16(ip[40:42])
+			dstPort := binary.BigEndian.Uint16(ip[42:44])
+			if !((srcPort == remote.Port() && dstPort == local.Port()) || (srcPort == local.Port() && dstPort == remote.Port())) {
+				return false, true
+			}
+			var s16, d16 [16]byte
+			copy(s16[:], ip[8:24])
+			copy(d16[:], ip[24:40])
+			source := netip.AddrPortFrom(netip.AddrFrom16(s16).Unmap(), srcPort)
+			destination := netip.AddrPortFrom(netip.AddrFrom16(d16).Unmap(), dstPort)
+			return (source == remote && destination == local) || (source == local && destination == remote), true
+		case 58: // ICMPv6
+			return false, true
+		case 17: // UDP
+			if len(ip) >= 44 && !isExportUDPTunnelPort(binary.BigEndian.Uint16(ip[40:42]), binary.BigEndian.Uint16(ip[42:44])) {
+				return false, true
+			}
+		}
+		return false, false
+	default:
+		return false, false
+	}
+}
+
 func matchesConnection(data []byte, link uint32, remote, local netip.AddrPort) bool {
+	remote = netip.AddrPortFrom(remote.Addr().WithZone("").Unmap(), remote.Port())
+	local = netip.AddrPortFrom(local.Addr().WithZone("").Unmap(), local.Port())
+	if matched, decided := matchesConnectionFast(data, link, remote, local); decided {
+		return matched
+	}
 	packet := packetio.Decode(data, link)
 	network := packet.NetworkLayer()
 	tcp, ok := packet.TransportLayer().(*layers.TCP)
@@ -509,8 +707,6 @@ func matchesConnection(data []byte, link uint32, remote, local netip.AddrPort) b
 	}
 	source := netip.AddrPortFrom(src.Unmap(), uint16(tcp.SrcPort))
 	destination := netip.AddrPortFrom(dst.Unmap(), uint16(tcp.DstPort))
-	remote = netip.AddrPortFrom(remote.Addr().WithZone("").Unmap(), remote.Port())
-	local = netip.AddrPortFrom(local.Addr().WithZone("").Unmap(), local.Port())
 	return (source == remote && destination == local) || (source == local && destination == remote)
 }
 

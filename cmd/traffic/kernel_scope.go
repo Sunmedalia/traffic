@@ -29,6 +29,7 @@ type kernelScopeFile struct {
 	snapshot kernelScopeSnapshot
 	ports    []uint32
 	previous []byte
+	notify   chan struct{}
 }
 
 func processStartIdentity(stream string, pid int) string {
@@ -61,7 +62,7 @@ func newKernelScopeFile(directory string, snapshot kernelScopeSnapshot, ports ma
 	if snapshot == nil {
 		return nil, fmt.Errorf("kernel scope has no target provider")
 	}
-	scope := &kernelScopeFile{snapshot: snapshot}
+	scope := &kernelScopeFile{snapshot: snapshot, notify: make(chan struct{}, 1)}
 	for port, selected := range ports {
 		if selected {
 			if port < 1 || port > 65535 {
@@ -134,12 +135,24 @@ func (s *kernelScopeFile) update() error {
 	s.previous = data
 	return nil
 }
+func (s *kernelScopeFile) trigger() {
+	if s == nil || s.notify == nil {
+		return
+	}
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+}
+
 func (s *kernelScopeFile) watch(ctx context.Context, failed func(error)) func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(200 * time.Millisecond)
+		// Targets refresh every 2s; polling at 1s fallback (instead of 200ms)
+		// avoids needless 5 Hz snapshot/marshal churn while staying responsive.
+		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -147,6 +160,11 @@ func (s *kernelScopeFile) watch(ctx context.Context, failed func(error)) func() 
 				return
 			case <-stop:
 				return
+			case <-s.notify:
+				if err := s.update(); err != nil {
+					failed(err)
+					return
+				}
 			case <-ticker.C:
 				if err := s.update(); err != nil {
 					failed(err)

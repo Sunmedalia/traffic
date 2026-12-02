@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -235,7 +234,7 @@ func run(args []string) error {
 		}
 		return nil
 	}
-	s, e := openStore(*dir)
+	s, e := openStoreSingle(*dir)
 	if e != nil {
 		return e
 	}
@@ -265,53 +264,45 @@ func run(args []string) error {
 	if cmd != "requests" && cmd != "events" {
 		return fmt.Errorf("unknown command %s", cmd)
 	}
-	prefix := *client + ":%"
-	if net.ParseIP(*client) != nil && strings.Contains(*client, ":") {
-		prefix = "[" + *client + "]:%"
+	filter := tuiFilter{
+		Since:    *since,
+		Client:   *client,
+		Service:  *service,
+		Rule:     *rule,
+		Severity: *severity,
 	}
-	query := "SELECT data FROM records WHERE time>=? AND (?='' OR client=? OR client LIKE ?)"
-	if cmd == "events" {
-		query += " AND alert>0"
-	}
-	query += " ORDER BY time DESC"
-	rows, e := s.db.Query(query, *since, *client, *client, prefix)
+	where, whereArgs := filter.whereWith(cmd == "events", s.caps)
+	whereArgs = append(whereArgs, max(*limit, 0))
+	// Push filters and LIMIT onto entries, then join requests.data (metadata
+	// only on engine 7-9, avoiding base64 encoding/decoding bodies only to drop them).
+	query := `SELECT entries.alerts, r.data FROM entries JOIN requests r ON r.id=entries.id WHERE ` + where + ` ORDER BY entries.time DESC, entries.id DESC LIMIT ?`
+	rows, e := s.db.Query(query, whereArgs...)
 	if e != nil {
 		return e
 	}
 	defer rows.Close()
 	result := []Transaction{}
 	for rows.Next() {
+		var rawAlerts string
 		var b []byte
-		if e = rows.Scan(&b); e != nil {
+		if e = rows.Scan(&rawAlerts, &b); e != nil {
 			return e
 		}
 		var t Transaction
 		if e = json.Unmarshal(b, &t); e != nil {
 			return e
 		}
-		if *service != "" && t.Service != *service {
-			continue
-		}
-		if cmd == "events" && len(t.Alerts) == 0 {
-			continue
-		}
-		if *rule != "" || *severity != "" {
-			match := false
-			for _, a := range t.Alerts {
-				if (*rule == "" || a.Rule == *rule) && severityRank(a.Severity) >= severityRank(*severity) {
-					match = true
-				}
+		if rawAlerts != "" && rawAlerts != "[]" {
+			t.Alerts = nil
+			if e = json.Unmarshal([]byte(rawAlerts), &t.Alerts); e != nil {
+				return e
 			}
-			if !match {
-				continue
-			}
+		} else {
+			t.Alerts = nil
 		}
 		t.Request = nil
 		t.Response = nil
 		result = append(result, t)
-		if len(result) >= *limit {
-			break
-		}
 	}
 	if e = rows.Err(); e != nil {
 		return e

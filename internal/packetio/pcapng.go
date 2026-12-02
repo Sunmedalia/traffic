@@ -14,13 +14,14 @@ import (
 )
 
 const (
-	sectionHeader   = 0x0a0d0d0a
-	interfaceBlock  = 1
-	obsoletePacket  = 2
-	simplePacket    = 3
-	enhancedPacket  = 6
-	maxNGInterfaces = 64
-	maxNGBlock      = maxSnapshot + (64 << 10)
+	sectionHeader                 = 0x0a0d0d0a
+	interfaceBlock                = 1
+	obsoletePacket                = 2
+	simplePacket                  = 3
+	enhancedPacket                = 6
+	maxNGInterfaces               = 64
+	maxNGBlock                    = maxSnapshot + (64 << 10)
+	maxConsecutiveNonPacketBlocks = 10000
 )
 
 type ngInterface struct {
@@ -158,9 +159,10 @@ func (r *ngReader) addInterface(data []byte) error {
 	return nil
 }
 
-func (r *ngReader) readPacket() ([]byte, gopacket.CaptureInfo, ngInterface, error) {
+func (r *ngReader) readPacket(copyData bool) ([]byte, gopacket.CaptureInfo, ngInterface, error) {
 	var info gopacket.CaptureInfo
 	var iface ngInterface
+	skipped := 0
 	for {
 		kind, data, err := r.block()
 		if err != nil {
@@ -171,14 +173,19 @@ func (r *ngReader) readPacket() ([]byte, gopacket.CaptureInfo, ngInterface, erro
 			if err := r.addInterface(data); err != nil {
 				return nil, info, iface, err
 			}
-			continue
+			skipped++
 		case simplePacket, obsoletePacket, enhancedPacket:
-			return r.packet(kind, data)
+			return r.packet(kind, data, copyData)
+		default:
+			skipped++
+		}
+		if skipped > maxConsecutiveNonPacketBlocks {
+			return nil, info, iface, fmt.Errorf("PCAPNG exceeds %d consecutive non-packet blocks", maxConsecutiveNonPacketBlocks)
 		}
 	}
 }
 
-func (r *ngReader) packet(kind uint32, data []byte) ([]byte, gopacket.CaptureInfo, ngInterface, error) {
+func (r *ngReader) packet(kind uint32, data []byte, copyData bool) ([]byte, gopacket.CaptureInfo, ngInterface, error) {
 	var info gopacket.CaptureInfo
 	var iface ngInterface
 	var index uint32
@@ -219,5 +226,9 @@ func (r *ngReader) packet(kind uint32, data []byte) ([]byte, gopacket.CaptureInf
 	if info.CaptureLength < 0 || info.CaptureLength > info.Length || info.CaptureLength > int(iface.snap) || (info.CaptureLength+3)&^3 > len(data)-size {
 		return nil, info, iface, fmt.Errorf("invalid PCAPNG packet length %d (wire length %d)", info.CaptureLength, info.Length)
 	}
-	return bytes.Clone(data[size : size+info.CaptureLength]), info, iface, nil
+	payload := data[size : size+info.CaptureLength]
+	if copyData {
+		payload = bytes.Clone(payload)
+	}
+	return payload, info, iface, nil
 }

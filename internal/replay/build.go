@@ -17,8 +17,9 @@ import (
 )
 
 type Options struct {
-	RequestLimit  int
-	ResponseLimit int
+	RequestLimit   int
+	ResponseLimit  int
+	CompressBodies bool
 }
 
 // Build reconstructs dir into db. Every decoder setting lives on the build's
@@ -30,7 +31,7 @@ func Build(ctx context.Context, dir string, db *sql.DB, options Options) (sessio
 	if options.RequestLimit < 1 || options.ResponseLimit < 1 {
 		return session.Stats{}, errors.New("invalid reconstruction body limits")
 	}
-	config := buildConfig{requestLimit: options.RequestLimit, responseLimit: options.ResponseLimit}
+	config := buildConfig{requestLimit: options.RequestLimit, responseLimit: options.ResponseLimit, compressBodies: options.CompressBodies}
 	var manifest struct {
 		Ports     []int            `json:"capture_ports"`
 		Addresses []string         `json:"local_addresses"`
@@ -55,13 +56,24 @@ func Build(ctx context.Context, dir string, db *sql.DB, options Options) (sessio
 	if _, err = db.Exec(RequestsTable); err != nil {
 		return session.Stats{}, err
 	}
-	s := &Store{db: db, dir: dir, localAddresses: map[string]bool{}, stats: Stats{Targets: manifest.Targets}, config: config}
+	buildCtx, cancelBuild := context.WithCancel(ctx)
+	defer cancelBuild()
+	s := &Store{db: db, dir: dir, localAddresses: map[string]bool{}, stats: Stats{Targets: manifest.Targets}, config: config, cancel: cancelBuild}
+	firstError := func(err error) error {
+		s.mu.Lock()
+		fatal := s.fatal
+		s.mu.Unlock()
+		if fatal != nil {
+			return fatal
+		}
+		return err
+	}
 	for _, address := range manifest.Addresses {
 		s.localAddresses[address] = true
 	}
 	p := newHTTP(s)
 	// Bounded batches write only the disposable local build, never raw evidence.
-	stopIndex := s.startIndexWriter(ctx)
+	stopIndex := s.startIndexWriter(buildCtx)
 	defer stopIndex()
 	files, err := session.PacketFiles(dir)
 	if err != nil {
@@ -79,32 +91,26 @@ func Build(ctx context.Context, dir string, db *sql.DB, options Options) (sessio
 	sort.Strings(keys)
 	for _, key := range keys {
 		sort.Strings(groups[key])
-		if err = replayPacketFiles(ctx, s, p, groups[key], "pcap:"+filepath.Base(key)); err != nil {
+		if err = replayPacketFiles(buildCtx, s, p, groups[key], "pcap:"+filepath.Base(key)); err != nil {
 			p.wg.Wait()
 			_ = stopIndex()
-			return s.stats, err
+			return s.stats, firstError(err)
 		}
 		p.wg.Wait()
 		// Interface groups have independent TCP assemblers and connection keys.
 		p.finish()
 	}
-	if err = replayEvents(ctx, dir, s, p); err != nil {
+	if err = replayEvents(buildCtx, dir, s, p); err != nil {
 		p.finish()
 		_ = stopIndex()
-		return s.stats, err
+		return s.stats, firstError(err)
 	}
 	p.finish()
 	if err = stopIndex(); err != nil {
 		// SQLite rolls a batch back on errors such as SQLITE_FULL, so the final
 		// commit then only reports "no transaction is active". Report the
 		// failure recorded first, which names the cause.
-		s.mu.Lock()
-		fatal := s.fatal
-		s.mu.Unlock()
-		if fatal != nil {
-			return s.stats, fatal
-		}
-		return s.stats, err
+		return s.stats, firstError(err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -136,6 +142,7 @@ type eventSource struct {
 	sawLoss             bool
 	uncertaintyOverflow bool
 	last                time.Time
+	lastExpire          time.Time
 }
 
 func replayEvents(ctx context.Context, dir string, s *Store, p *HTTPProcessor) error {
@@ -293,7 +300,12 @@ func replayEvents(ctx context.Context, dir string, s *Store, p *HTTPProcessor) e
 				}
 				s.mu.Unlock()
 			}
-			source.frames.expire(event.Time, false, p, "")
+			// Idle timeout is 1 minute; sweeping at most once per second of
+			// monotonic event time avoids O(events * active_connections) scans.
+			if !event.Time.IsZero() && (source.lastExpire.IsZero() || event.Time.Sub(source.lastExpire) >= time.Second) {
+				source.lastExpire = event.Time
+				source.frames.expire(event.Time, false, p, "")
+			}
 			truncated := event.OriginalLength > len(event.Data)
 			// v0.1.3 eCapture marked every later event after a transport loss.
 			// The recorded boundary supplies the actual connection scope.

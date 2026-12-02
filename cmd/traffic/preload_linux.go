@@ -16,6 +16,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -279,6 +280,34 @@ func recvPreloadNonblocking(raw syscall.RawConn, buffer, ancillary []byte) (n, o
 	return n, oobn, flags, false, nil
 }
 
+// parsePreloadCredentials extracts SCM_CREDENTIALS in-place without allocating
+// in the common single-cmsg case, falling back to ParseSocketControlMessage
+// when multiple ancillary messages are present.
+func parsePreloadCredentials(oob []byte) (unix.Ucred, bool) {
+	hdrSize := unix.CmsgLen(0)
+	wantLen := unix.CmsgLen(unix.SizeofUcred)
+	if len(oob) >= wantLen {
+		hdr := (*unix.Cmsghdr)(unsafe.Pointer(&oob[0]))
+		if int(hdr.Len) == wantLen && hdr.Level == unix.SOL_SOCKET && hdr.Type == unix.SCM_CREDENTIALS && len(oob) <= unix.CmsgSpace(unix.SizeofUcred) {
+			cred := *(*unix.Ucred)(unsafe.Pointer(&oob[hdrSize]))
+			return cred, true
+		}
+	}
+	messages, err := unix.ParseSocketControlMessage(oob)
+	if err != nil {
+		return unix.Ucred{}, false
+	}
+	var cred unix.Ucred
+	found := false
+	for _, message := range messages {
+		if c, e := unix.ParseUnixCredentials(&message); e == nil && c != nil {
+			cred = *c
+			found = true
+		}
+	}
+	return cred, found
+}
+
 func capturePreload(ctx context.Context, s *Store, p *eventRecorder, path string, allowedUIDs []uint32) error {
 	connection, err := openPreloadSocket(path, allowedUIDs)
 	if err != nil {
@@ -292,10 +321,14 @@ func capturePreload(ctx context.Context, s *Store, p *eventRecorder, path string
 	}
 	type rawTarget struct {
 		pid          int
+		pidPrefix    string
+		sourceKey    string
+		verifiedAt   time.Time
 		target       session.Target
 		lastSequence uint64
 	}
 	assemblers := map[string]*rawTarget{}
+	byPID := map[int]*rawTarget{}
 	endReason := "probe_stopped"
 	exitRecorded := false
 	defer func() {
@@ -306,7 +339,7 @@ func capturePreload(ctx context.Context, s *Store, p *eventRecorder, path string
 		sort.Strings(ids)
 		for _, id := range ids {
 			a := assemblers[id]
-			if err := p.record("preload/"+id, "openssl-preload", a.target, session.RawEvent{Type: "end", Reason: endReason}); err != nil {
+			if err := p.record(a.sourceKey, "openssl-preload", a.target, session.RawEvent{Type: "end", Reason: endReason}); err != nil {
 				s.fail(err)
 			}
 		}
@@ -330,6 +363,7 @@ func capturePreload(ctx context.Context, s *Store, p *eventRecorder, path string
 		select {
 		case <-ctx.Done():
 			stopAccepting()
+			_ = connection.SetReadDeadline(time.Now())
 		case <-stopDone:
 		}
 	}()
@@ -339,6 +373,7 @@ func capturePreload(ctx context.Context, s *Store, p *eventRecorder, path string
 	s.stats.TLS = "listening-preload"
 	s.mu.Unlock()
 	s.report()
+	activeTLS := false
 	localDrainTimeout := drainTimeout
 	draining := false
 	var drainDeadline time.Time
@@ -376,7 +411,6 @@ func capturePreload(ctx context.Context, s *Store, p *eventRecorder, path string
 				break
 			}
 		} else {
-			connection.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 			n, oobn, flags, _, err = connection.ReadMsgUnix(buffer, ancillary)
 			if err != nil {
 				if ctx.Err() != nil {
@@ -401,23 +435,12 @@ func capturePreload(ctx context.Context, s *Store, p *eventRecorder, path string
 				continue
 			}
 		}
-		messages, err := unix.ParseSocketControlMessage(ancillary[:oobn])
-		if err != nil {
-			continue
-		}
-		var credentials *unix.Ucred
-		for _, message := range messages {
-			if credential, e := unix.ParseUnixCredentials(&message); e == nil {
-				credentials = credential
-			}
-		}
-		if credentials == nil || !preloadUIDAllowed(credentials.Uid, allowedUIDs) {
+		credentials, ok := parsePreloadCredentials(ancillary[:oobn])
+		if !ok || !preloadUIDAllowed(credentials.Uid, allowedUIDs) {
 			continue
 		}
 		if flags&(unix.MSG_TRUNC|unix.MSG_CTRUNC) != 0 {
-			s.mu.Lock()
-			s.stats.TLSDropped++
-			s.mu.Unlock()
+			s.noteTLSDropped(1)
 			continue
 		}
 		var event struct {
@@ -427,21 +450,36 @@ func capturePreload(ctx context.Context, s *Store, p *eventRecorder, path string
 		if err := json.Unmarshal(buffer[:n], &event); err != nil {
 			continue
 		}
-		identity, err := processIdentity("/proc", int(credentials.Pid))
-		if err != nil || identity != event.ProcessID || event.Protocol != "traffic-openssl-v1" {
-			s.mu.Lock()
-			s.stats.TLSDropped++
-			s.mu.Unlock()
+		if event.Protocol != "traffic-openssl-v1" {
+			s.noteTLSDropped(1)
 			continue
+		}
+		pid := int(credentials.Pid)
+		now := time.Now()
+		var identity string
+		assembler := byPID[pid]
+		if assembler != nil && assembler.target.ID == event.ProcessID && now.Sub(assembler.verifiedAt) < 5*time.Second {
+			identity = assembler.target.ID
+		} else {
+			live, idErr := processIdentity("/proc", pid)
+			if idErr != nil || live != event.ProcessID {
+				s.noteTLSDropped(1)
+				continue
+			}
+			identity = live
+			assembler = assemblers[identity]
+			if assembler != nil {
+				assembler.verifiedAt = now
+				byPID[pid] = assembler
+			}
 		}
 		if event.Type != "data" && event.Type != "loss" && event.Type != "close" {
 			continue
 		}
-		if event.Type != "loss" && !strings.HasPrefix(event.Connection, strconv.Itoa(int(credentials.Pid))+"-") {
-			continue
-		}
-		assembler := assemblers[identity]
 		if assembler == nil {
+			if event.Type != "loss" && !strings.HasPrefix(event.Connection, strconv.Itoa(pid)+"-") {
+				continue
+			}
 			oldIDs := make([]string, 0, len(assemblers))
 			for id := range assemblers {
 				oldIDs = append(oldIDs, id)
@@ -451,20 +489,28 @@ func capturePreload(ctx context.Context, s *Store, p *eventRecorder, path string
 				old := assemblers[id]
 				live, err := processIdentity("/proc", old.pid)
 				if err != nil || live != id {
-					if err := p.record("preload/"+id, "openssl-preload", old.target, session.RawEvent{Type: "end", Reason: "target_exited"}); err != nil {
+					if err := p.record(old.sourceKey, "openssl-preload", old.target, session.RawEvent{Type: "end", Reason: "target_exited"}); err != nil {
 						return err
 					}
 					delete(assemblers, id)
+					if byPID[old.pid] == old {
+						delete(byPID, old.pid)
+					}
 				}
 			}
 			if len(assemblers) >= 256 {
-				s.mu.Lock()
-				s.stats.TLSDropped++
-				s.mu.Unlock()
+				s.noteTLSDropped(1)
 				continue
 			}
-			assembler = &rawTarget{pid: int(credentials.Pid), target: session.Target{PID: int(credentials.Pid), ID: identity, Service: "openssl"}}
+			assembler = &rawTarget{
+				pid:        pid,
+				pidPrefix:  strconv.Itoa(pid) + "-",
+				sourceKey:  "preload/" + identity,
+				verifiedAt: now,
+				target:     session.Target{PID: pid, ID: identity, Service: "openssl"},
+			}
 			assemblers[identity] = assembler
+			byPID[pid] = assembler
 			target, err := processTarget("/proc", assembler.pid)
 			if err == nil {
 				populateTarget("/proc", &target)
@@ -483,23 +529,28 @@ func capturePreload(ctx context.Context, s *Store, p *eventRecorder, path string
 				s.stats.Targets = append(active, target)
 				s.mu.Unlock()
 			}
+		} else if event.Type != "loss" && !strings.HasPrefix(event.Connection, assembler.pidPrefix) {
+			continue
 		}
 		if event.Sequence > 0 {
 			if assembler.lastSequence > 0 && event.Sequence != assembler.lastSequence+1 {
 				reason, unit, count := sequenceDiscontinuity(assembler.lastSequence, event.Sequence)
 				s.gap("openssl-preload", identity, reason, unit, count)
-				if err := p.record("preload/"+identity, "openssl-preload", assembler.target, session.RawEvent{Type: "loss", Reason: reason, Unit: unit, Count: count}); err != nil {
+				if err := p.record(assembler.sourceKey, "openssl-preload", assembler.target, session.RawEvent{Type: "loss", Reason: reason, Unit: unit, Count: count}); err != nil {
 					return err
 				}
 			}
 			assembler.lastSequence = event.Sequence
 		}
-		if err := p.openssl("preload/"+identity, "openssl-preload", assembler.target, event.opensslEvent); err != nil {
+		if err := p.openssl(assembler.sourceKey, "openssl-preload", assembler.target, event.opensslEvent); err != nil {
 			return err
 		}
-		s.mu.Lock()
-		s.stats.TLS = "active-preload"
-		s.mu.Unlock()
+		if !activeTLS {
+			s.mu.Lock()
+			s.stats.TLS = "active-preload"
+			s.mu.Unlock()
+			activeTLS = true
+		}
 	}
 	exitRecorded = true
 	if drainTimedOut {

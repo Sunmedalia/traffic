@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/Sunmedalia/traffic/internal/index"
 )
 
 // Version is the reconstruction engine version. Bump it whenever replay
@@ -53,6 +55,22 @@ type indexExecutor interface {
 	QueryRow(string, ...any) *sql.Row
 }
 
+const (
+	indexBatchMaxOps   = 4096
+	indexBatchMaxBytes = 16 << 20
+)
+
+func (s *Store) indexBatchLimits() (int, int) {
+	ops, bytes := s.indexBatchOps, s.indexBatchBytes
+	if ops <= 0 {
+		ops = indexBatchMaxOps
+	}
+	if bytes <= 0 {
+		bytes = indexBatchMaxBytes
+	}
+	return ops, bytes
+}
+
 // Transactions bound write amplification while restore reads the same writer
 // transaction. Independent analysts see only committed WAL snapshots.
 func (s *Store) indexExecutorLocked() (indexExecutor, error) {
@@ -64,23 +82,15 @@ func (s *Store) indexExecutorLocked() (indexExecutor, error) {
 		if err != nil {
 			return nil, err
 		}
-		read, err := tx.Prepare(indexRead)
-		if err != nil {
-			_ = tx.Rollback()
-			return nil, err
-		}
+		// Prepare only INSERT up front; READ and UPDATE are prepared lazily
+		// on demand when a spilled request is restored or overwritten.
 		insert, err := tx.Prepare(indexInsert)
 		if err != nil {
 			_ = tx.Rollback()
 			return nil, err
 		}
-		update, err := tx.Prepare(indexUpdate)
-		if err != nil {
-			_ = tx.Rollback()
-			return nil, err
-		}
 		s.indexTx = tx
-		s.indexRead, s.indexInsert, s.indexUpdate = read, insert, update
+		s.indexRead, s.indexInsert, s.indexUpdate = nil, insert, nil
 	}
 	return s.indexTx, nil
 }
@@ -88,6 +98,11 @@ func (s *Store) indexExecutorLocked() (indexExecutor, error) {
 // Statements belong to one batch transaction and are closed by Commit/Rollback.
 // Restore must read through that same transaction to see uncommitted requests.
 func (s *Store) indexReadRowLocked(reader indexExecutor, id string) *sql.Row {
+	if s.indexTx != nil && s.indexRead == nil {
+		if stmt, err := s.indexTx.Prepare(indexRead); err == nil {
+			s.indexRead = stmt
+		}
+	}
 	if s.indexRead != nil {
 		return s.indexRead.QueryRow(id)
 	}
@@ -105,10 +120,15 @@ const (
 )
 
 func (s *Store) persist(t Transaction) ([]Alert, error) {
-	// Encoding needs no index state; keep it outside the writer lock.
+	// Encoding and optional body compression need no index state; keep them outside the writer lock.
 	data, err := encodeMetadata(t)
 	if err != nil {
 		return nil, err
+	}
+	reqBlob, respBlob := t.Request, t.Response
+	if s.config.compressBodies {
+		reqBlob = index.CompressBlob(reqBlob)
+		respBlob = index.CompressBlob(respBlob)
 	}
 	stamp := t.Time.UTC().Format(indexTimeFormat)
 	s.indexMu.Lock()
@@ -119,9 +139,9 @@ func (s *Store) persist(t Transaction) ([]Alert, error) {
 	}
 	var result sql.Result
 	if s.indexInsert != nil {
-		result, err = s.indexInsert.Exec(t.ID, stamp, t.Client, 0, data, t.Request, t.Response)
+		result, err = s.indexInsert.Exec(t.ID, stamp, t.Client, 0, data, reqBlob, respBlob)
 	} else {
-		result, err = writer.Exec(indexInsert, t.ID, stamp, t.Client, 0, data, t.Request, t.Response)
+		result, err = writer.Exec(indexInsert, t.ID, stamp, t.Client, 0, data, reqBlob, respBlob)
 	}
 	if err != nil {
 		return nil, err
@@ -132,10 +152,15 @@ func (s *Store) persist(t Transaction) ([]Alert, error) {
 	}
 	fresh := inserted == 1
 	if !fresh {
+		if s.indexTx != nil && s.indexUpdate == nil {
+			if stmt, prepErr := s.indexTx.Prepare(indexUpdate); prepErr == nil {
+				s.indexUpdate = stmt
+			}
+		}
 		if s.indexUpdate != nil {
-			_, err = s.indexUpdate.Exec(stamp, t.Client, 0, data, t.Request, t.Response, t.ID)
+			_, err = s.indexUpdate.Exec(stamp, t.Client, 0, data, reqBlob, respBlob, t.ID)
 		} else {
-			_, err = writer.Exec(indexUpdate, stamp, t.Client, 0, data, t.Request, t.Response, t.ID)
+			_, err = writer.Exec(indexUpdate, stamp, t.Client, 0, data, reqBlob, respBlob, t.ID)
 		}
 		if err != nil {
 			return nil, err
@@ -143,11 +168,12 @@ func (s *Store) persist(t Transaction) ([]Alert, error) {
 	}
 	if s.indexBatching {
 		s.indexOps++
-		s.indexBytes += len(data) + len(t.Request) + len(t.Response)
+		s.indexBytes += len(data) + len(reqBlob) + len(respBlob)
 		s.mu.Lock()
 		s.stats.IndexPendingWrites = uint64(s.indexOps)
 		s.mu.Unlock()
-		if s.indexOps >= 64 || s.indexBytes >= 4<<20 {
+		maxOps, maxBytes := s.indexBatchLimits()
+		if s.indexOps >= maxOps || s.indexBytes >= maxBytes {
 			if err := s.flushIndexLocked(); err != nil {
 				return nil, err
 			}
@@ -210,7 +236,7 @@ func (s *Store) startIndexWriter(ctx context.Context) func() error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(250 * time.Millisecond)
+		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {

@@ -204,48 +204,56 @@ func captureWindowsProbe(ctx context.Context, s *Store, p *eventRecorder, target
 		if message.Type != "send" {
 			continue
 		}
-		var payload struct {
-			opensslEvent
-			Code string `json:"code"`
+		// Decode only lightweight routing metadata first so IIS events do not
+		// base64-decode data_b64 twice via opensslEvent and then iisEvent.
+		var header struct {
+			Sequence uint64 `json:"sequence"`
+			Type     string `json:"type"`
+			Protocol string `json:"protocol"`
+			Message  string `json:"message"`
+			Code     string `json:"code"`
 		}
-		if err := json.Unmarshal(message.Payload, &payload); err != nil {
+		if err := json.Unmarshal(message.Payload, &header); err != nil {
 			return err
 		}
-		event := payload.opensslEvent
-		if event.Sequence > 0 {
-			if (nginx || lastSequence > 0) && event.Sequence != lastSequence+1 {
+		if header.Sequence > 0 {
+			if (nginx || lastSequence > 0) && header.Sequence != lastSequence+1 {
 				sequenceGap = nginx
-				reason, unit, count := sequenceDiscontinuity(lastSequence, event.Sequence)
+				reason, unit, count := sequenceDiscontinuity(lastSequence, header.Sequence)
 				if err := recordLoss(reason, unit, count); err != nil {
 					return err
 				}
 			}
 
-			lastSequence = event.Sequence
+			lastSequence = header.Sequence
 		}
-		if event.Type == "error" {
-			err := fmt.Errorf("Windows TLS probe: %s", event.Message)
+		if header.Type == "error" {
+			err := fmt.Errorf("Windows TLS probe: %s", header.Message)
 			if !nginx {
 				return err
 			}
-			if payload.Code == "unsupported_openssl" {
+			if header.Code == "unsupported_openssl" {
 				attachRejected = true
-				err = fmt.Errorf("%w: %s", errUnsupportedWindowsOpenSSL, event.Message)
+				err = fmt.Errorf("%w: %s", errUnsupportedWindowsOpenSSL, header.Message)
 			}
 			stopAfterProbeError(err)
 			continue
 		}
-		// Frida pins the process at attach time. Once its identity is verified,
-		// the same session can still deliver queued messages after the PID exits.
-		if nginx && !identityVerified {
+		// Frida pins the process handle at attach time for all Windows backends.
+		// Verify the PID's start identity once; afterwards queued events continue
+		// draining cleanly even if the worker recycles without per-event Win32 syscalls.
+		if !identityVerified {
 			live, err := processIdentity("", target.PID)
 			if err != nil || live != target.ID {
+				if !nginx && ctx.Err() != nil {
+					return nil
+				}
 				return fmt.Errorf("Windows TLS target identity changed")
 			}
 			identityVerified = true
 		}
-		if event.Type == "ready" {
-			if event.Protocol != protocol {
+		if header.Type == "ready" {
+			if header.Protocol != protocol {
 				return fmt.Errorf("Windows TLS helper protocol version mismatch")
 			}
 			attached()
@@ -257,15 +265,6 @@ func captureWindowsProbe(ctx context.Context, s *Store, p *eventRecorder, target
 			}
 			continue
 		}
-		if !nginx {
-			live, err := processIdentity("", target.PID)
-			if err != nil || live != target.ID {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return fmt.Errorf("Windows TLS target identity changed")
-			}
-		}
 		if backend == "iis" {
 			var apiEvent iisEvent
 			if err := json.Unmarshal(message.Payload, &apiEvent); err != nil {
@@ -276,6 +275,10 @@ func captureWindowsProbe(ctx context.Context, s *Store, p *eventRecorder, target
 			}
 
 			continue
+		}
+		var event opensslEvent
+		if err := json.Unmarshal(message.Payload, &event); err != nil {
+			return err
 		}
 		if err := p.openssl(source, backend, target, event); err != nil {
 			return err

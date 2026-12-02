@@ -56,11 +56,14 @@ func resolveClient(t *Transaction, proxies []netip.Prefix) {
 	if err != nil || !trustedProxy(peer, proxies) {
 		return
 	}
-	request, _, err := session.ParseRequest(t.Request)
+	raw := t.Request
+	if headLen := session.HeaderBlockLength(raw); headLen >= 0 {
+		raw = raw[:headLen]
+	}
+	request, _, err := session.ParseRequest(raw)
 	if err != nil {
 		return
 	}
-	request.Body.Close()
 	values, forwarded := request.Header["X-Forwarded-For"]
 	source := "x-forwarded-for"
 	if !forwarded {
