@@ -12,7 +12,7 @@ import (
 // Version is the reconstruction engine version. Bump it whenever replay
 // output changes for the same evidence and limits: an analysis may reuse the
 // requests of an earlier generation only when it was built by this version.
-const Version = 1
+const Version = 2
 
 // RequestsTable is the reconstruction layout. data holds the transaction
 // metadata as JSON without the request and response members; the bodies are

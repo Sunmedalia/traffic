@@ -194,12 +194,25 @@ func anyOfStrings(set []string) *prefilter {
 	return anyOfConditions(conditions)
 }
 
-func rulePrefilter(expression *syntax.Regexp) *prefilter {
-	return literalFacts(expression).need
+const (
+	// prefilterSetLimit bounds the strings one exact set may hold.
+	prefilterSetLimit = 32
+	// Global budgets bound AST traversal and star-expansion splits so crafted
+	// nested quantifiers (e.g. (((...a...)x*)x*)...) never blow up exponentially.
+	maxPrefilterVisits = 1024
+	maxPrefilterSplits = 16
+)
+
+type prefilterBuilder struct {
+	memo   map[*syntax.Regexp]literalFact
+	visits int
+	splits int
 }
 
-// prefilterSetLimit bounds the strings one exact set may hold.
-const prefilterSetLimit = 32
+func rulePrefilter(expression *syntax.Regexp) *prefilter {
+	builder := &prefilterBuilder{memo: make(map[*syntax.Regexp]literalFact)}
+	return builder.literalFacts(expression).need
+}
 
 // literalFact describes one subexpression. exact, when not nil, lists every
 // lowercase ASCII string it can match; need is a condition any match implies.
@@ -234,57 +247,72 @@ func concatenate(left, right []string) []string {
 	return uniqueStrings(out)
 }
 
-func literalFacts(expression *syntax.Regexp) literalFact {
+func (b *prefilterBuilder) literalFacts(expression *syntax.Regexp) literalFact {
+	if fact, ok := b.memo[expression]; ok {
+		return fact
+	}
+	b.visits++
+	if b.visits > maxPrefilterVisits {
+		return literalFact{}
+	}
+	var result literalFact
 	switch expression.Op {
 	case syntax.OpLiteral:
 		if len(expression.Rune) == 0 {
-			return literalFact{}
+			break
 		}
+		ascii := true
 		for _, r := range expression.Rune {
 			if r > 127 {
-				return literalFact{}
+				ascii = false
+				break
 			}
 		}
-		value := strings.ToLower(string(expression.Rune))
-		return literalFact{exact: []string{value}, need: &prefilter{text: value}}
+		if ascii {
+			value := strings.ToLower(string(expression.Rune))
+			result = literalFact{exact: []string{value}, need: &prefilter{text: value}}
+		}
 	case syntax.OpCharClass:
 		var set []string
+		ok := true
 		for i := 0; i < len(expression.Rune); i += 2 {
 			low, high := expression.Rune[i], expression.Rune[i+1]
 			if high > 127 || len(set)+int(high-low)+1 > 16 {
-				return literalFact{}
+				ok = false
+				break
 			}
 			for value := low; value <= high; value++ {
 				set = append(set, strings.ToLower(string(value)))
 			}
 		}
-		set = uniqueStrings(set)
-		return literalFact{exact: set, need: anyOfStrings(set)}
+		if ok {
+			set = uniqueStrings(set)
+			result = literalFact{exact: set, need: anyOfStrings(set)}
+		}
 	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
 		// Zero-width: matches only the empty string and keeps neighbours adjacent.
-		return literalFact{exact: []string{""}}
+		result = literalFact{exact: []string{""}}
 	case syntax.OpCapture:
-		return literalFacts(expression.Sub[0])
+		result = b.literalFacts(expression.Sub[0])
 	case syntax.OpQuest:
-		inner := literalFacts(expression.Sub[0]).exact
-		if inner == nil || len(inner) >= prefilterSetLimit {
-			return literalFact{}
+		inner := b.literalFacts(expression.Sub[0]).exact
+		if inner != nil && len(inner) < prefilterSetLimit {
+			result = literalFact{exact: uniqueStrings(append(append([]string(nil), inner...), ""))}
 		}
-		return literalFact{exact: uniqueStrings(append(append([]string(nil), inner...), ""))}
 	case syntax.OpPlus:
-		return literalFact{need: literalFacts(expression.Sub[0]).need}
+		result = literalFact{need: b.literalFacts(expression.Sub[0]).need}
 	case syntax.OpRepeat:
 		if expression.Min > 0 {
-			return literalFact{need: literalFacts(expression.Sub[0]).need}
+			result = literalFact{need: b.literalFacts(expression.Sub[0]).need}
 		}
 	case syntax.OpConcat:
-		return concatFacts(expression.Sub, starExpansions)
+		result = b.concatFacts(expression.Sub, starExpansions)
 	case syntax.OpAlternate:
 		var exact []string
 		exactKnown := true
 		needs := make([]*prefilter, 0, len(expression.Sub))
 		for _, child := range expression.Sub {
-			fact := literalFacts(child)
+			fact := b.literalFacts(child)
 			if fact.exact == nil || len(exact)+len(fact.exact) > prefilterSetLimit {
 				exactKnown = false
 			} else if exactKnown {
@@ -292,13 +320,13 @@ func literalFacts(expression *syntax.Regexp) literalFact {
 			}
 			needs = append(needs, fact.need)
 		}
-		fact := literalFact{need: anyOfConditions(needs)}
+		result = literalFact{need: anyOfConditions(needs)}
 		if exactKnown {
-			fact.exact = uniqueStrings(exact)
+			result.exact = uniqueStrings(exact)
 		}
-		return fact
 	}
-	return literalFact{}
+	b.memo[expression] = result
+	return result
 }
 
 // starExpansions bounds how many x* children of one concatenation are split
@@ -310,18 +338,19 @@ const starExpansions = 2
 // finished run requires one of its strings. A repeated exact child, such as
 // \s+, both ends the run before it and starts the next one. x* is either
 // empty, keeping its neighbours adjacent, or x+.
-func concatFacts(children []*syntax.Regexp, expansions int) literalFact {
-	if expansions > 0 {
+func (b *prefilterBuilder) concatFacts(children []*syntax.Regexp, expansions int) literalFact {
+	if expansions > 0 && b.splits < maxPrefilterSplits {
 		for i, child := range children {
-			if child.Op != syntax.OpStar || literalFacts(child.Sub[0]).exact == nil {
+			if child.Op != syntax.OpStar || b.literalFacts(child.Sub[0]).exact == nil {
 				continue
 			}
+			b.splits++
 			empty := append(append([]*syntax.Regexp(nil), children[:i]...), children[i+1:]...)
 			repeated := append([]*syntax.Regexp(nil), children...)
 			repeated[i] = &syntax.Regexp{Op: syntax.OpPlus, Flags: child.Flags, Sub: child.Sub}
 			return literalFact{need: anyOfConditions([]*prefilter{
-				concatFacts(empty, expansions-1).need,
-				concatFacts(repeated, expansions-1).need,
+				b.concatFacts(empty, expansions-1).need,
+				b.concatFacts(repeated, expansions-1).need,
 			})}
 		}
 	}
@@ -333,14 +362,14 @@ func concatFacts(children []*syntax.Regexp, expansions int) literalFact {
 		run = []string{""}
 	}
 	for _, child := range children {
-		fact := literalFacts(child)
+		fact := b.literalFacts(child)
 		if exact != nil && fact.exact != nil {
 			exact = concatenate(exact, fact.exact)
 		} else {
 			exact = nil
 		}
 		if fact.exact == nil {
-			if repeated := repeatedExact(child); repeated != nil {
+			if repeated := b.repeatedExact(child); repeated != nil {
 				// The first repetition follows the run and the last one
 				// precedes the next child.
 				if joined := concatenate(run, repeated); joined != nil {
@@ -366,11 +395,11 @@ func concatFacts(children []*syntax.Regexp, expansions int) literalFact {
 }
 
 // repeatedExact returns the exact set of x in x+ or x{n,m} with n > 0.
-func repeatedExact(expression *syntax.Regexp) []string {
+func (b *prefilterBuilder) repeatedExact(expression *syntax.Regexp) []string {
 	if expression.Op != syntax.OpPlus && (expression.Op != syntax.OpRepeat || expression.Min < 1) {
 		return nil
 	}
-	exact := literalFacts(expression.Sub[0]).exact
+	exact := b.literalFacts(expression.Sub[0]).exact
 	if len(exact) == 0 || (len(exact) == 1 && exact[0] == "") {
 		return nil
 	}

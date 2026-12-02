@@ -56,15 +56,45 @@ function enqueue(event, data = null) {
 }
 
 let transportSequence = 0;
+const knownRequestTTLMs = 60000;
+function evictOldestRequest() {
+    let oldestId = null;
+    let oldestState = null;
+    let oldestTime = Infinity;
+    for (const [id, state] of requests) {
+        const ts = state.updated || state.created || 0;
+        if (ts < oldestTime) {
+            oldestTime = ts;
+            oldestId = id;
+            oldestState = state;
+        }
+    }
+    if (oldestId === null) return;
+    if (oldestState.known) {
+        enqueue({type: 'gap', id: oldestId, reason: 'Request state table full; evicted stale incomplete request'});
+        enqueue({type: 'response-end', id: oldestId});
+    } else if (oldestState.deferred.length > 0 && !ignored.has(oldestId)) {
+        dropped++;
+        diagnostics.unmatched_receive++;
+        unmatchedReported.receive++;
+    }
+    discard(oldestId);
+}
+
 function flush() {
     recoveryBudget = 32;
+    const now = Date.now();
     for (const [id, state] of requests) {
-        if (!state.known && Date.now() - state.created > 5000) {
+        if (!state.known && now - state.created > 5000) {
             if (state.deferred.length > 0 && !ignored.has(id)) {
                 dropped++;
                 diagnostics.unmatched_receive++;
                 unmatchedReported.receive++;
             }
+            discard(id);
+        } else if (state.known && now - (state.updated || state.created) > knownRequestTTLMs) {
+            enqueue({type: 'gap', id, reason: 'Incomplete IIS request timed out before response completion'});
+            enqueue({type: 'response-end', id});
             discard(id);
         }
     }
@@ -81,9 +111,13 @@ function flush() {
 function stateFor(id) {
     if (ignored.has(id)) return undefined;
     let state = requests.get(id);
-    if (state === undefined && requests.size < 512) {
-        state = {request: 0, response: 0, known: false, deferred: [], created: Date.now(), ended: false, lost: false};
-        requests.set(id, state);
+    if (state === undefined) {
+        if (requests.size >= 512) evictOldestRequest();
+        if (requests.size < 512) {
+            const now = Date.now();
+            state = {request: 0, response: 0, known: false, deferred: [], created: now, updated: now, ended: false, lost: false};
+            requests.set(id, state);
+        }
     }
     return state;
 }
@@ -101,6 +135,7 @@ function discard(id) {
 function dispatch(event, data = null) {
     const state = requests.get(event.id);
     if (state === undefined) return;
+    state.updated = Date.now();
     if (state.known) { enqueue(event, data); return; }
     const size = data === null ? 0 : data.byteLength;
     if (deferredCount >= 512 || deferredBytes + size > captureQueueBytes) {
@@ -281,6 +316,7 @@ function receiveRequest(operation, description = null) {
     if (observedRequests.size >= 8192) observedRequests.delete(observedRequests.values().next().value);
     observedRequests.add(id);
     state.known = true;
+    state.updated = Date.now();
     enqueue(Object.assign({type: 'request'}, details));
     const observed = state.request;
     state.request = 0;
@@ -352,8 +388,15 @@ function complete(operation, status, length) {
                 if (status !== 0 || length === 0) dispatch({type: 'request-end', id: operation.id});
             } else if (requests.has(operation.id)) gap(operation.id, 'Request body I/O failed: ' + status);
         } else if (operation.kind === 'send') {
-            if (status !== 0) gap(operation.id, 'Response I/O failed: ' + status);
-            if ((operation.flags & 2) === 0 && requests.has(operation.id)) {
+            if (status !== 0) {
+                gap(operation.id, 'Response I/O failed: ' + status);
+                if (requests.has(operation.id)) {
+                    const state = requests.get(operation.id);
+                    dispatch({type: 'response-end', id: operation.id});
+                    state.ended = true;
+                    if (state.known) requests.delete(operation.id);
+                }
+            } else if ((operation.flags & 2) === 0 && requests.has(operation.id)) {
                 const state = requests.get(operation.id);
                 dispatch({type: 'response-end', id: operation.id});
                 state.ended = true;

@@ -145,6 +145,9 @@ func captureChecks(service string, pid int, library, probe string, java bool, ja
 }
 
 func linuxLibraryReason(path, probe string) string {
+	if strings.HasSuffix(path, " (deleted)") {
+		return "mapped OpenSSL library was deleted or replaced on disk; restart target service before TLS capture"
+	}
 	file, err := elf.Open(path)
 	if err != nil {
 		return "mapped library is not a readable ELF binary"

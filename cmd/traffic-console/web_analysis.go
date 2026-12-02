@@ -24,6 +24,14 @@ type webAnalysisJob struct {
 	Report    *analysisReport `json:"report,omitempty"`
 }
 
+func cloneWebAnalysisJob(job *webAnalysisJob) *webAnalysisJob {
+	if job == nil {
+		return nil
+	}
+	copyJob := *job
+	return &copyJob
+}
+
 func (w *webServer) handleAnalyze(rw http.ResponseWriter, r *http.Request) {
 	var input struct {
 		RulesFile string `json:"rules_file"`
@@ -64,22 +72,24 @@ func (w *webServer) handleAnalyze(rw http.ResponseWriter, r *http.Request) {
 	}
 	dir := s.dir
 	release()
-	w.jobMu.Lock()
-	defer w.jobMu.Unlock()
-	if w.ctx.Err() != nil {
-		webError(rw, 503, errors.New("分析服务正在停止"))
-		return
-	}
-	if w.job != nil && w.job.State == "running" {
-		webError(rw, 409, errors.New("已有分析任务正在运行，请等待完成或先取消"))
-		return
-	}
 	var random [16]byte
 	if _, err = rand.Read(random[:]); err != nil {
 		webError(rw, 500, err)
 		return
 	}
+	w.jobMu.Lock()
+	if w.ctx.Err() != nil {
+		w.jobMu.Unlock()
+		webError(rw, 503, errors.New("分析服务正在停止"))
+		return
+	}
+	if w.job != nil && w.job.State == "running" {
+		w.jobMu.Unlock()
+		webError(rw, 409, errors.New("已有分析任务正在运行，请等待完成或先取消"))
+		return
+	}
 	job := &webAnalysisJob{ID: hex.EncodeToString(random[:]), SessionID: r.PathValue("sid"), RulesFile: input.RulesFile, State: "running", Started: time.Now().UTC()}
+	snapshot := cloneWebAnalysisJob(job)
 	ctx, cancel := context.WithCancel(w.ctx)
 	w.job, w.jobCancel = job, cancel
 	w.jobHistory = append([]*webAnalysisJob{job}, w.jobHistory...)
@@ -105,17 +115,19 @@ func (w *webServer) handleAnalyze(rw http.ResponseWriter, r *http.Request) {
 			job.Report = &report
 		}
 	}()
-	webJSON(rw, http.StatusAccepted, job)
+	w.jobMu.Unlock()
+	webJSON(rw, http.StatusAccepted, snapshot)
 }
 
 func (w *webServer) handleAnalysisStatus(rw http.ResponseWriter, r *http.Request) {
 	w.jobMu.Lock()
-	defer w.jobMu.Unlock()
-	history := w.jobHistory
-	if history == nil {
-		history = []*webAnalysisJob{}
+	job := cloneWebAnalysisJob(w.job)
+	history := make([]*webAnalysisJob, len(w.jobHistory))
+	for i, item := range w.jobHistory {
+		history[i] = cloneWebAnalysisJob(item)
 	}
-	webJSON(rw, 200, map[string]any{"job": w.job, "history": history})
+	w.jobMu.Unlock()
+	webJSON(rw, 200, map[string]any{"job": job, "history": history})
 }
 
 func (w *webServer) handleAnalysisCancel(rw http.ResponseWriter, r *http.Request) {
@@ -127,11 +139,13 @@ func (w *webServer) handleAnalysisCancel(rw http.ResponseWriter, r *http.Request
 		return
 	}
 	w.jobMu.Lock()
-	defer w.jobMu.Unlock()
 	if w.job == nil || w.job.ID != input.ID || w.job.State != "running" {
+		w.jobMu.Unlock()
 		webError(rw, 409, errors.New("该任务已结束或已被替换"))
 		return
 	}
-	w.jobCancel()
+	cancel := w.jobCancel
+	w.jobMu.Unlock()
+	cancel()
 	webJSON(rw, 202, map[string]bool{"cancelling": true})
 }

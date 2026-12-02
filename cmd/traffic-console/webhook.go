@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,23 @@ var (
 	cgnatPrefix          = netip.MustParsePrefix("100.64.0.0/10")
 	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
 	nat64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48")
+	// Special-purpose, documentation, benchmarking, and IPv4-embedding/tunneling
+	// prefixes that Go's IsGlobalUnicast reports true for and IsPrivate false.
+	blockedWebhookPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("::/8"),            // IANA reserved IPv6 (covers ::/96 IPv4-compatible, ::ffff:0:0:0/96 IPv4-translated, etc.; ::1 handled above)
+		netip.MustParsePrefix("2002::/16"),       // 6to4 (embeds arbitrary IPv4)
+		netip.MustParsePrefix("2001::/32"),       // Teredo tunneling
+		netip.MustParsePrefix("fec0::/10"),       // deprecated site-local IPv6
+		netip.MustParsePrefix("100::/64"),        // discard-only IPv6
+		netip.MustParsePrefix("2001:db8::/32"),   // documentation IPv6
+		netip.MustParsePrefix("2001:2::/48"),     // benchmarking IPv6
+		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking / internal mesh
+		netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+		netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+		netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+		netip.MustParsePrefix("240.0.0.0/4"),     // reserved / future use
+	}
 )
 
 func isLoopbackHost(host string) bool {
@@ -68,11 +86,17 @@ func checkWebhookIPForHost(ip netip.Addr, loopbackHost, allowPrivate, requireLoo
 		return nil
 	}
 	// Global unicast excludes link-local, unspecified and multicast.
-	// The rest of IPv4's zero network, cloud metadata, and NAT64 prefixes need explicit checks.
+	// The rest of IPv4's zero network, cloud metadata, NAT64, and special-purpose
+	// / tunneling prefixes need explicit checks.
 	if !ip.IsGlobalUnicast() || (ip.Is4() && ip.As4()[0] == 0) ||
 		ip == ec2MetadataIPv6 || ip == ecsMetadataIPv4 ||
 		nat64WellKnownPrefix.Contains(ip) || nat64LocalPrefix.Contains(ip) {
 		return fmt.Errorf("webhook destination %s is not permitted", ip)
+	}
+	for _, prefix := range blockedWebhookPrefixes {
+		if prefix.Contains(ip) {
+			return fmt.Errorf("webhook destination %s is not permitted", ip)
+		}
 	}
 	if requireLoopback {
 		return fmt.Errorf("TRAFFIC_WEBHOOK_TOKEN requires HTTPS for non-loopback webhook destinations")
@@ -127,7 +151,7 @@ func webhookDialContext(resolver *net.Resolver, allowPrivate, requireLoopback bo
 			// Share the connection budget so an unreachable address leaves
 			// time for later candidates. A numeric dial never resolves again.
 			attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(allowed)-i))
-			conn, err := dialer.DialContext(attempt, network, net.JoinHostPort(ip.String(), port))
+			conn, err := dialer.DialContext(attempt, network, net.JoinHostPort(ip.Unmap().WithZone("").String(), port))
 			cancel()
 			if err == nil {
 				return conn, nil
@@ -154,7 +178,14 @@ type alertWebhook struct {
 }
 
 func newAlertWebhook(s *deliveryReport, endpoint, token string) *alertWebhook {
-	ctx, cancel := context.WithCancel(context.Background())
+	return newAlertWebhookContext(context.Background(), s, endpoint, token)
+}
+
+func newAlertWebhookContext(parent context.Context, s *deliveryReport, endpoint, token string) *alertWebhook {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
 	parsed, _ := url.Parse(endpoint)
 	requireLoopback := token != "" && (parsed == nil || parsed.Scheme != "https")
 	privateEndpoint := privateWebhookEndpoint.Load()
@@ -194,6 +225,45 @@ func newAlertWebhook(s *deliveryReport, endpoint, token string) *alertWebhook {
 	return w
 }
 
+// send blocks under backpressure until the payload enters the delivery queue or
+// ctx is cancelled, so offline analysis with >128 alerts never drops alerts
+// purely because SQLite iteration outpaces HTTP delivery.
+func (w *alertWebhook) send(ctx context.Context, payload []byte) error {
+	if len(payload) > 4<<20 {
+		w.store.mu.Lock()
+		w.store.stats.AlertDeliveryDropped++
+		w.store.mu.Unlock()
+		return nil
+	}
+	for {
+		w.mu.Lock()
+		if w.closed {
+			w.mu.Unlock()
+			return context.Canceled
+		}
+		if w.queuedBytes+len(payload) <= 4<<20 {
+			select {
+			case w.queue <- payload:
+				w.queuedBytes += len(payload)
+				w.mu.Unlock()
+				return nil
+			default:
+			}
+		}
+		w.mu.Unlock()
+		timer := time.NewTimer(2 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			w.store.mu.Lock()
+			w.store.stats.AlertDeliveryDropped++
+			w.store.mu.Unlock()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func (w *alertWebhook) enqueue(payload []byte) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -229,6 +299,7 @@ func (w *alertWebhook) deliver(ctx context.Context, payload []byte) error {
 		if w.token != "" {
 			request.Header.Set("Authorization", "Bearer "+w.token)
 		}
+		var retryDelay time.Duration
 		response, err := w.client.Do(request)
 		if err == nil {
 			io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
@@ -240,6 +311,9 @@ func (w *alertWebhook) deliver(ctx context.Context, payload []byte) error {
 			if response.StatusCode != 429 && response.StatusCode < 500 {
 				return err
 			}
+			if secs, parseErr := strconv.Atoi(strings.TrimSpace(response.Header.Get("Retry-After"))); parseErr == nil && secs > 0 {
+				retryDelay = min(time.Duration(secs)*time.Second, 5*time.Second)
+			}
 		}
 		// Keep destination credentials and query parameters out of persisted errors.
 		last = err
@@ -249,7 +323,10 @@ func (w *alertWebhook) deliver(ctx context.Context, payload []byte) error {
 		if attempt == 2 {
 			break
 		}
-		timer := time.NewTimer(time.Duration(attempt+1) * 100 * time.Millisecond)
+		if retryDelay == 0 {
+			retryDelay = time.Duration(attempt+1) * 100 * time.Millisecond
+		}
+		timer := time.NewTimer(retryDelay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -260,26 +337,33 @@ func (w *alertWebhook) deliver(ctx context.Context, payload []byte) error {
 	return last
 }
 
-// Drain during normal shutdown, then cancel remaining network calls after five seconds.
-func (w *alertWebhook) close() {
+// drain closes intake and waits until all queued alerts finish delivering or ctx
+// is cancelled, avoiding an arbitrary 5s cutoff during offline batch delivery.
+func (w *alertWebhook) drain(ctx context.Context) error {
 	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		return
+	if !w.closed {
+		w.closed = true
+		close(w.queue)
 	}
-	w.closed = true
-	close(w.queue)
 	w.mu.Unlock()
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
+	var err error
 	select {
 	case <-w.done:
-	case <-timer.C:
+	case <-ctx.Done():
+		err = ctx.Err()
 		w.cancel()
 		<-w.done
 	}
 	w.cancel()
 	w.client.CloseIdleConnections()
+	return err
+}
+
+// Drain during normal shutdown, then cancel remaining network calls after five seconds.
+func (w *alertWebhook) close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = w.drain(ctx)
 }
 
 // Delivery counters are local analysis output; capture status remains untouched.

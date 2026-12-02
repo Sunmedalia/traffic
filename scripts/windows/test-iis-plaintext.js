@@ -354,5 +354,41 @@ for (const concurrent of [1, 5]) {
     assert.equal(events.length, 1);
     assert.equal(events[0].data.byteLength, 100000); // > 65536 not truncated!
     assert.equal(events[0].event.incomplete, false);
+
+    // Regression (P0-3b): A single dropped event (e.g. fd < 0) must emit an inline
+    // loss record and must NOT blackhole subsequent healthy connections before flush().
+    vm.runInContext('dropped = 1;', sslCtx);
+    const c3 = {};
+    writeHook.onEnter.call(c3, [new SSLPtr(0xabc0), new SSLPtr(0x2000), new SSLPtr(128)]);
+    writeHook.onLeave.call(c3, new SSLPtr(128));
+    const afterDrop = JSON.parse(vm.runInContext('JSON.stringify(events.map(x => ({type: x.event.type, count: x.event.count ?? null, size: x.data ? x.data.byteLength : 0})))', sslCtx));
+    assert.equal(afterDrop.length, 3);
+    assert.deepEqual(afterDrop[1], {type: 'loss', count: 1, size: 0});
+    assert.deepEqual(afterDrop[2], {type: 'data', count: null, size: 128});
+    assert.equal(vm.runInContext('dropped', sslCtx), 0);
+}
+
+// Regression (P0-3c): Failed streaming sends and abandoned known requests must not
+// permanently wedge the 512-entry IIS requests table and blackhole subsequent HTTPS.
+{
+    const f = fixture();
+    // 1. Failed streaming send (flags & 2 !== 0, status !== 0) must free the known entry.
+    f.evaluate('receiveRequest({buffer: request})');
+    assert.equal(f.value('requests.size'), 1);
+    f.evaluate("complete({kind: 'send', id: key(request.add(16).readU64()), flags: 2, done: false}, 0xc0000120, 0)");
+    assert.equal(f.value('requests.size'), 0);
+
+    // 2. Stale known entries expire on TTL in flush().
+    f.evaluate("const stale = {request: 0, response: 0, known: true, deferred: [], created: Date.now() - 70000, updated: Date.now() - 70000, ended: false, lost: false}; requests.set('0xstale1', stale); flush();");
+    assert.equal(f.value("requests.has('0xstale1')"), false);
+    assert.equal(f.sentMessages.some(m => m.event.type === 'gap' && m.event.id === '0xstale1'), true);
+
+    // 3. Filling requests with 512 abandoned known entries must evict the oldest instead of dropping #513.
+    f.evaluate("const base = Date.now() - 10000; for (let i = 0; i < 512; i++) requests.set('0xab' + i, {request: 0, response: 0, known: true, deferred: [], created: base + i, updated: base + i, ended: false, lost: false});");
+    assert.equal(f.value('requests.size'), 512);
+    f.evaluate("const next = stateFor('0xnew513'); if (!next) throw new Error('stateFor wedged at 512');");
+    assert.equal(f.value('requests.size'), 512);
+    assert.equal(f.value("requests.has('0xab0')"), false);
+    assert.equal(f.value("requests.has('0xnew513')"), true);
 }
 console.log('IIS completion recovery regression tests passed');

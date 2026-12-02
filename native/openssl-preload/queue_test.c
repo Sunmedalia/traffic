@@ -206,7 +206,71 @@ static void test_monotonic_wait(void) {
     pthread_mutex_unlock(&wait_mutex);
 }
 
+static void test_config_fail_closed(void) {
+    char dir[] = "/tmp/traffic-cfg-XXXXXX";
+    assert(mkdtemp(dir));
+    char path[256], linkpath[256], dbg[256];
+    assert(snprintf(path, sizeof(path), "%s/preload.conf", dir) > 0);
+    assert(snprintf(linkpath, sizeof(linkpath), "%s/link.conf", dir) > 0);
+    assert(snprintf(dbg, sizeof(dbg), "%s/debug.log", dir) > 0);
+
+    /* Missing targets= must fail closed and not populate debug_path. */
+    FILE *f = fopen(path, "w");
+    assert(f);
+    fprintf(f, "socket=/tmp/s.sock\ndebug_file=%s\n", dbg);
+    fclose(f);
+    destination[0] = 0;
+    debug_path[0] = 0;
+    load_config_file(path, 0);
+    assert(destination[0] == 0 && debug_path[0] == 0);
+
+    /* Empty targets= must fail closed. */
+    f = fopen(path, "w");
+    assert(f);
+    fprintf(f, "socket=/tmp/s.sock\ntargets=\ndebug_file=%s\n", dbg);
+    fclose(f);
+    load_config_file(path, 0);
+    assert(destination[0] == 0 && debug_path[0] == 0);
+
+    /* Oversized targets (>=256 bytes) must fail closed, never wildcard. */
+    f = fopen(path, "w");
+    assert(f);
+    fprintf(f, "socket=/tmp/s.sock\ntargets=");
+    for (int i = 0; i < 60; i++)
+        fprintf(f, "nginx%d,", i);
+    fprintf(f, "\ndebug_file=%s\n", dbg);
+    fclose(f);
+    load_config_file(path, 0);
+    assert(destination[0] == 0 && debug_path[0] == 0);
+
+    /* Symlink config must be rejected (O_NOFOLLOW). */
+    f = fopen(path, "w");
+    assert(f);
+    fprintf(f, "socket=/tmp/s.sock\ntargets=*\ndebug_file=%s\n", dbg);
+    fclose(f);
+    assert(symlink(path, linkpath) == 0);
+    load_config_file(linkpath, 0);
+    assert(destination[0] == 0 && debug_path[0] == 0);
+    assert(unlink(linkpath) == 0);
+
+    /* World-writable config must be rejected. */
+    assert(chmod(path, 0666) == 0);
+    load_config_file(path, 0);
+    assert(destination[0] == 0 && debug_path[0] == 0);
+
+    /* Valid 0600 config with explicit targets=* succeeds. */
+    assert(chmod(path, 0600) == 0);
+    load_config_file(path, 0);
+    assert(!strcmp(destination, "/tmp/s.sock") && !strcmp(debug_path, dbg));
+    destination[0] = 0;
+    debug_path[0] = 0;
+
+    assert(unlink(path) == 0);
+    assert(rmdir(dir) == 0);
+}
+
 int main(void) {
+    test_config_fail_closed();
     test_monotonic_wait();
     test_connection_deletion();
     test_endpoints();

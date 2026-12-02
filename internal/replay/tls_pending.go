@@ -84,6 +84,7 @@ func (f *Frames) ingest(key string, payload []byte, meta frameContext, head bool
 		}
 	}
 	isHTTP2 := f.http2[key]
+	h2Dir := f.http2Dir[key]
 	evicted := f.evicted
 	f.evicted = nil
 	f.mu.Unlock()
@@ -112,11 +113,16 @@ func (f *Frames) ingest(key string, payload []byte, meta frameContext, head bool
 	}
 	for _, chunk := range chunks {
 		if isHTTP2 {
-			_, portText, _ := net.SplitHostPort(meta.local)
-			port, _ := strconv.Atoi(portText)
-			request := strings.HasSuffix(key, "read")
-			if !p.s.capturePort(port) {
-				request = !request
+			var request bool
+			if h2Dir != 0 {
+				request = h2Dir > 0
+			} else {
+				_, portText, _ := net.SplitHostPort(meta.local)
+				port, _ := strconv.Atoi(portText)
+				request = strings.HasSuffix(key, "read")
+				if !p.s.capturesAllPorts() && port > 0 && !p.s.capturePort(port) {
+					request = !request
+				}
 			}
 			h2meta := meta
 			h2meta.first = now
@@ -144,6 +150,7 @@ func (f *Frames) expire(now time.Time, all bool, p *HTTPProcessor, connection st
 			expired = append(expired, partial{f.buffers[key], meta})
 			f.remove(key)
 			delete(f.http2, key)
+			delete(f.http2Dir, key)
 		}
 	}
 	f.mu.Unlock()

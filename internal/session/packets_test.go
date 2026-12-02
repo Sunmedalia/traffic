@@ -38,4 +38,22 @@ func TestPacketFilesLayouts(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("legacy session %v %v", files, err)
 	}
+
+	// Symlinks to outside files must not be returned by PacketFiles.
+	if runtime.GOOS != "windows" {
+		outside := filepath.Join(t.TempDir(), "secret.pcap")
+		if err := os.WriteFile(outside, []byte("secret"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(root, "packets"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, "packets", "evil.pcap")); err != nil {
+			t.Fatal(err)
+		}
+		files, err = PacketFiles(root)
+		if err != nil || len(files) != 1 {
+			t.Fatalf("symlink pcap was included: %v %v", files, err)
+		}
+	}
 }

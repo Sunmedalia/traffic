@@ -30,6 +30,22 @@ func TestPreloadSocketRefusesExistingPath(t *testing.T) {
 		connection.Close()
 		t.Fatal("accepted relative socket")
 	}
+	worldWritable := t.TempDir()
+	if err := os.Chmod(worldWritable, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if connection, err := openPreloadSocket(filepath.Join(worldWritable, "events.sock"), nil); err == nil {
+		connection.Close()
+		t.Fatal("accepted world-writable parent directory")
+	}
+	symlinkDir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), symlinkDir); err != nil {
+		t.Fatal(err)
+	}
+	if connection, err := openPreloadSocket(filepath.Join(symlinkDir, "events.sock"), nil); err == nil {
+		connection.Close()
+		t.Fatal("accepted symlink parent directory")
+	}
 }
 
 func TestPreloadCredentialAndProcessIdentity(t *testing.T) {

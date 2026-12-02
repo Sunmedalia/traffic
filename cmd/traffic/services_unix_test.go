@@ -111,3 +111,67 @@ func TestListeningSnapshotSharesNamespaceButRefreshesPorts(t *testing.T) {
 		t.Fatal("namespaces mixed", isolated)
 	}
 }
+
+func TestContainerLibraryPreservesProcRootAndDetectsDeleted(t *testing.T) {
+	proc := t.TempDir()
+	// Create fake host /usr/lib/libssl.so.3 and fake container /proc/42/root symlink -> "/"
+	// mirroring Linux magic /proc/<pid>/root behavior.
+	if err := os.MkdirAll(filepath.Join(proc, "self", "ns"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("mnt:[100]", filepath.Join(proc, "self", "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+	// Container PID 42 has a different mount namespace.
+	if err := os.MkdirAll(filepath.Join(proc, "42", "ns"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("mnt:[200]", filepath.Join(proc, "42", "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+	hostReal := filepath.Join(t.TempDir(), "real-libssl.so.3")
+	if err := os.WriteFile(hostReal, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Dir(hostReal), filepath.Join(proc, "42", "root")); err != nil {
+		t.Fatal(err)
+	}
+	containerPath := filepath.Join(proc, "42", "root", filepath.Base(hostReal))
+	if got := resolveTargetLibrary(proc, 42, containerPath); got != containerPath {
+		t.Fatalf("container library path stripped proc root: got %q want %q", got, containerPath)
+	}
+
+	// Host PID 43 shares mount namespace -> symlink resolves to canonical host path.
+	if err := os.MkdirAll(filepath.Join(proc, "43", "ns"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("mnt:[100]", filepath.Join(proc, "43", "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Dir(hostReal), filepath.Join(proc, "43", "root")); err != nil {
+		t.Fatal(err)
+	}
+	hostViaProc := filepath.Join(proc, "43", "root", filepath.Base(hostReal))
+	wantResolved, err := filepath.EvalSymlinks(hostReal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveTargetLibrary(proc, 43, hostViaProc); got != wantResolved {
+		t.Fatalf("same-ns library did not resolve: got %q want %q", got, wantResolved)
+	}
+
+	// Verify maps parsing handles paths with spaces and detects (deleted) mappings.
+	mapsWithDeleted := []byte("1000-2000 r-xp 0 00:01 1 /usr/lib/x86_64/libssl.so.3 (deleted)\n")
+	p, del := mappedOpenSSLLibrary(mapsWithDeleted)
+	if p != "/usr/lib/x86_64/libssl.so.3" || !del {
+		t.Fatalf("mappedOpenSSLLibrary deleted: got %q %v", p, del)
+	}
+	if reason := linuxLibraryReason("/proc/42/root/usr/lib/libssl.so.3 (deleted)", ""); !strings.Contains(reason, "deleted") {
+		t.Fatalf("expected deleted library preflight rejection, got %q", reason)
+	}
+	mapsWithSpace := []byte("1000-2000 r-xp 0 00:01 1 /opt/my app/libssl.so.3\n")
+	p, del = mappedOpenSSLLibrary(mapsWithSpace)
+	if p != "/opt/my app/libssl.so.3" || del {
+		t.Fatalf("mappedOpenSSLLibrary space path: got %q %v", p, del)
+	}
+}
