@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="icon-title icon-desc">
+  <title id="icon-title">traffic</title>
+  <desc id="icon-desc">traffic icon: an obsidian forensic shield aperture crossed by a luminous cyan-teal packet waveform with a coral alert peak and verified evidence node.</desc>
+  <defs>
+    <linearGradient id="bg" x1="36" y1="24" x2="476" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B111C"/>
+      <stop offset="55%" stop-color="#0E1E2B"/>
+      <stop offset="100%" stop-color="#11323A"/>
+    </linearGradient>
+    <radialGradient id="ambient" cx="256" cy="196" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3DD6C4" stop-opacity="0.22"/>
+      <stop offset="58%" stop-color="#3DD6C4" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#0B111C" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="alert-glow" cx="280" cy="168" r="72" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6161" stop-opacity="0.44"/>
+      <stop offset="55%" stop-color="#FF6161" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#FF6161" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7CF7E4" stop-opacity="0.46"/>
+      <stop offset="45%" stop-color="#3DD6C4" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#5B9DFF" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="shield-top" x1="128" y1="92" x2="384" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B9DFF"/>
+      <stop offset="50%" stop-color="#5CEAD7"/>
+      <stop offset="100%" stop-color="#3DD6C4"/>
+    </linearGradient>
+    <linearGradient id="shield-bottom" x1="128" y1="280" x2="384" y2="424" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2FA39A"/>
+      <stop offset="55%" stop-color="#3DD6C4"/>
+      <stop offset="100%" stop-color="#4FCF88"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="88" y1="256" x2="424" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5B9DFF"/>
+      <stop offset="38%" stop-color="#3DD6C4"/>
+      <stop offset="58%" stop-color="#87FFF0"/>
+      <stop offset="100%" stop-color="#4FCF88"/>
+    </linearGradient>
+    <linearGradient id="inner-fill" x1="256" y1="108" x2="256" y2="404" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#153240" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#0B1621" stop-opacity="0.88"/>
+    </linearGradient>
+    <pattern id="micro-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#8ADDD4" stroke-opacity="0.055" stroke-width="1"/>
+    </pattern>
+    <clipPath id="card-clip">
+      <rect x="24" y="24" width="464" height="464" rx="112"/>
+    </clipPath>
+    <filter id="pulse-glow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Base squircle container -->
+  <g clip-path="url(#card-clip)">
+    <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bg)"/>
+    <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#micro-grid)"/>
+    <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#ambient)"/>
+    <circle cx="280" cy="168" r="72" fill="url(#alert-glow)"/>
+  </g>
+  <rect x="25.5" y="25.5" width="461" height="461" rx="110.5" fill="none" stroke="url(#rim)" stroke-width="3"/>
+
+  <!-- Translucent hexagonal shield core -->
+  <path d="M256 106 L378 164 L378 348 L256 406 L134 348 L134 164 Z" fill="url(#inner-fill)"/>
+
+  <!-- Subtle secondary packet stream rails inside shield -->
+  <path d="M158 214 H204 L222 196 H316 L334 214 H354" fill="none" stroke="#5B9DFF" stroke-opacity="0.28" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M158 308 H222 L240 326 H312 L330 308 H354" fill="none" stroke="#4FCF88" stroke-opacity="0.24" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Precision open-aperture shield arcs -->
+  <path d="M126 214 V172 C126 162 132 153 141 149 L246 99 C252 96 260 96 266 99 L371 149 C380 153 386 162 386 172 V214"
+        fill="none" stroke="url(#shield-top)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M126 298 V340 C126 350 132 359 141 363 L246 413 C252 416 260 416 266 413 L371 363 C380 359 386 350 386 340 V298"
+        fill="none" stroke="url(#shield-bottom)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Calibrated inner ticks -->
+  <path d="M238 128 H274" stroke="#7CF7E4" stroke-opacity="0.45" stroke-width="4" stroke-linecap="round"/>
+  <path d="M238 384 H274" stroke="#4FCF88" stroke-opacity="0.45" stroke-width="4" stroke-linecap="round"/>
+
+  <!-- Glowing diagnostic traffic waveform crossing left-to-right -->
+  <path d="M88 256 H170 L196 212 L230 314 L280 168 L320 288 L348 256 H424"
+        fill="none" stroke="#3DD6C4" stroke-opacity="0.34" stroke-width="24" stroke-linecap="round" stroke-linejoin="round" filter="url(#pulse-glow)"/>
+  <path d="M88 256 H170 L196 212 L230 314 L280 168 L320 288 L348 256 H424"
+        fill="none" stroke="url(#wave)" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Ingress (capture) node -->
+  <circle cx="88" cy="256" r="14" fill="#0D1926" stroke="#5B9DFF" stroke-width="7"/>
+  <!-- Egress (preserved evidence) node -->
+  <circle cx="424" cy="256" r="14" fill="#0D1F24" stroke="#4FCF88" stroke-width="7"/>
+
+  <!-- Anomaly / alert apex beacon -->
+  <circle cx="280" cy="168" r="24" fill="#FF6161" fill-opacity="0.24"/>
+  <circle cx="280" cy="168" r="12" fill="#FF6161" stroke="#FFF1F1" stroke-width="3.5"/>
+</svg>

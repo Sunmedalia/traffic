@@ -100,7 +100,7 @@ button.icon { min-width: 30px; padding: 4px 6px; }
   background: var(--panel);
 }
 .brand { display: inline-flex; align-items: center; gap: 8px; margin-right: 10px; font: 700 13px var(--mono); letter-spacing: .2em; color: var(--text); text-decoration: none; }
-.brand-mark { width: 10px; height: 16px; border-radius: 2px; background: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 35%, transparent)); }
+.brand-mark { width: 22px; height: 22px; flex: none; display: block; border-radius: 5px; }
 .session-context { padding: 7px 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
 .crumb { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--muted); white-space: nowrap; }
 .crumb[hidden] { display: none; }
