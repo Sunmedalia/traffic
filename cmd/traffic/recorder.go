@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sunmedalia/traffic/internal/session"
@@ -27,16 +29,17 @@ type sourceRecordState struct {
 }
 
 type eventRecorder struct {
-	mu         sync.Mutex
-	closeOnce  sync.Once
-	store      *Store
-	policy     evidenceBackpressurePolicy
-	writer     *evidenceWriter
-	writerCfg  *evidenceWriterConfig
-	customSink evidenceSink
-	initErr    error
-	sources    map[string]*sourceRecordState
-	closed     bool
+	mu           sync.Mutex
+	closeOnce    sync.Once
+	store        *Store
+	policy       evidenceBackpressurePolicy
+	writer       *evidenceWriter
+	writerAtomic atomic.Pointer[evidenceWriter]
+	writerCfg    *evidenceWriterConfig
+	customSink   evidenceSink
+	initErr      error
+	sources      map[string]*sourceRecordState
+	closed       bool
 }
 
 func newRecorder(s *Store) *eventRecorder {
@@ -65,12 +68,26 @@ func isControlRawEvent(event session.RawEvent) bool {
 	}
 }
 
+var rawEventBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) },
+}
+
 func marshalRawEventLine(event session.RawEvent) ([]byte, error) {
-	encoded, err := json.Marshal(event)
+	buf := rawEventBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	enc := json.NewEncoder(buf)
+	err := enc.Encode(event)
 	if err != nil {
+		if buf.Cap() <= 64<<10 {
+			rawEventBufPool.Put(buf)
+		}
 		return nil, err
 	}
-	return append(encoded, '\n'), nil
+	out := bytes.Clone(buf.Bytes())
+	if buf.Cap() <= 64<<10 {
+		rawEventBufPool.Put(buf)
+	}
+	return out, nil
 }
 
 func (r *eventRecorder) ensureWriterLocked() error {
@@ -93,7 +110,7 @@ func (r *eventRecorder) ensureWriterLocked() error {
 			r.store.gap("raw-tls", "", reason, "errors", 1)
 			return hardErr
 		}
-		sink = newEvidenceFile(file)
+		sink = newTrackedEvidenceFile(file, &r.store.evidenceWrittenBytes)
 	}
 	cfg := defaultEvidenceWriterConfig(r.policy)
 	if r.writerCfg != nil {
@@ -103,6 +120,7 @@ func (r *eventRecorder) ensureWriterLocked() error {
 		}
 	}
 	r.writer = newEvidenceWriterWithConfig(r.store, sink, "raw-tls", cfg)
+	r.writerAtomic.Store(r.writer)
 	return nil
 }
 
@@ -134,7 +152,15 @@ func (r *eventRecorder) recordOutcome(source, backend string, target session.Tar
 	if r.writerCfg != nil && r.writerCfg.policy != "" {
 		policy = r.writerCfg.policy
 	}
+	// Base64 bytes alone are a lower bound on the final JSON line.
+	minSize := 1 + base64.StdEncoding.EncodedLen(len(event.Data))
+	if event.IIS != nil {
+		minSize += base64.StdEncoding.EncodedLen(len(event.IIS.Data))
+	}
 	preflight := policy == evidenceBackpressureDrop && !control
+	if preflight && r.writerAtomic.Load().hasFastHeadroom(minSize) {
+		preflight = false
+	}
 
 	now := time.Now().UTC()
 	event = rawEventForSource(event, source, now)
@@ -149,11 +175,20 @@ func (r *eventRecorder) recordOutcome(source, backend string, target session.Tar
 	var lossState *sourceRecordState
 	var lossCount uint64
 	for {
+		var notices [3]evidenceNotice
+		noticeCount := 0
+		addNotice := func(n evidenceNotice) {
+			if (n.reason != "" && n.count > 0) || n.failErr != nil {
+				notices[noticeCount] = n
+				noticeCount++
+			}
+		}
 		r.mu.Lock()
 		if err := r.readyWriterLocked(); err != nil {
 			r.mu.Unlock()
 			return false, err
 		}
+		writer := r.writer
 		state := r.sources[source]
 		if state == nil && len(r.sources) >= maxRawEventSources {
 			r.mu.Unlock()
@@ -170,21 +205,22 @@ func (r *eventRecorder) recordOutcome(source, backend string, target session.Tar
 			continue
 		}
 		if preflight {
-			// Base64 bytes alone are a lower bound on the final JSON line.
-			minSize := 1 + base64.StdEncoding.EncodedLen(len(event.Data))
-			if event.IIS != nil {
-				minSize += base64.StdEncoding.EncodedLen(len(event.IIS.Data))
-			}
-			shed, err := r.writer.shedBeforeEncoding(minSize)
+			shed, n1, err := writer.shedBeforeEncodingNoEmit(minSize)
+			addNotice(n1)
 			if shed && err == nil {
 				if state == nil {
-					state, err = r.addSourceLocked(source, sourceBytes)
+					var n2 evidenceNotice
+					state, n2, err = r.addSourceLocked(source, sourceBytes)
+					addNotice(n2)
 				}
 				if err == nil {
 					state.pendingLoss++
 				}
 			}
 			r.mu.Unlock()
+			for i := 0; i < noticeCount; i++ {
+				writer.emitNotice(notices[i])
+			}
 			if shed || err != nil {
 				return false, err
 			}
@@ -196,9 +232,14 @@ func (r *eventRecorder) recordOutcome(source, backend string, target session.Tar
 			continue
 		}
 		if state == nil {
-			state, err = r.addSourceLocked(source, sourceBytes)
+			var n1 evidenceNotice
+			state, n1, err = r.addSourceLocked(source, sourceBytes)
+			addNotice(n1)
 			if err != nil || event.Type == "source" {
 				r.mu.Unlock()
+				for i := 0; i < noticeCount; i++ {
+					writer.emitNotice(notices[i])
+				}
 				return err == nil, err
 			}
 		} else if event.Type == "source" {
@@ -210,14 +251,22 @@ func (r *eventRecorder) recordOutcome(source, backend string, target session.Tar
 		if state.pendingLoss > 0 && (lossState != state || lossCount != state.pendingLoss) {
 			lossState, lossCount = state, state.pendingLoss
 			r.mu.Unlock()
+			for i := 0; i < noticeCount; i++ {
+				writer.emitNotice(notices[i])
+			}
 			lossBytes, err = marshalSourceLoss(source, lossCount, event.Time)
 			if err != nil {
 				return false, err
 			}
 			continue
 		}
-		accepted, err := r.recordPreparedLocked(state, event, control, eventBytes, lossBytes)
+		accepted, n2, n3, err := r.recordPreparedLocked(state, event, control, eventBytes, lossBytes)
+		addNotice(n2)
+		addNotice(n3)
 		r.mu.Unlock()
+		for i := 0; i < noticeCount; i++ {
+			writer.emitNotice(notices[i])
+		}
 		return accepted, err
 	}
 }
@@ -236,43 +285,49 @@ func (r *eventRecorder) readyWriterLocked() error {
 	return r.writer.failure()
 }
 
-func (r *eventRecorder) addSourceLocked(source string, encoded []byte) (*sourceRecordState, error) {
+func (r *eventRecorder) addSourceLocked(source string, encoded []byte) (*sourceRecordState, evidenceNotice, error) {
 	if len(r.sources) >= maxRawEventSources {
-		return nil, fmt.Errorf("too many active probe sources")
+		return nil, evidenceNotice{}, fmt.Errorf("too many active probe sources")
 	}
-	if err := r.writer.writeOwnedControl(encoded); err != nil {
-		return nil, err
+	notice, err := r.writer.writeControlNoEmit(encoded, true)
+	if err != nil {
+		return nil, notice, err
 	}
 	state := &sourceRecordState{}
 	r.sources[source] = state
-	return state, nil
+	return state, notice, nil
 }
 
-func (r *eventRecorder) recordPreparedLocked(state *sourceRecordState, event session.RawEvent, control bool, eventBytes, lossBytes []byte) (bool, error) {
+func (r *eventRecorder) recordPreparedLocked(state *sourceRecordState, event session.RawEvent, control bool, eventBytes, lossBytes []byte) (bool, evidenceNotice, evidenceNotice, error) {
 	if control {
+		var n1 evidenceNotice
 		if state.pendingLoss > 0 {
-			if err := r.writer.writeOwnedControl(lossBytes); err != nil {
-				return false, err
+			var err error
+			n1, err = r.writer.writeControlNoEmit(lossBytes, true)
+			if err != nil {
+				return false, n1, evidenceNotice{}, err
 			}
 			state.pendingLoss = 0
 		}
-		if err := r.writer.writeOwnedControl(eventBytes); err != nil {
-			return false, err
+		n2, err := r.writer.writeControlNoEmit(eventBytes, true)
+		if err != nil {
+			return false, n1, n2, err
 		}
 		if event.Type == "end" {
 			delete(r.sources, event.Source)
 		}
-		return true, nil
+		return true, n1, n2, nil
 	}
 	var accepted bool
+	var notice evidenceNotice
 	var err error
 	if state.pendingLoss > 0 {
-		accepted, err = r.writer.writeOwnedRecoveryAndData(lossBytes, eventBytes)
+		accepted, notice, err = r.writer.writeOwnedRecoveryAndDataNoEmit(lossBytes, eventBytes)
 	} else {
-		accepted, err = r.writer.writeOwnedData(eventBytes)
+		accepted, notice, err = r.writer.writeDataNoEmit(eventBytes, true)
 	}
 	if err != nil {
-		return false, err
+		return false, notice, evidenceNotice{}, err
 	}
 	if !accepted {
 		state.pendingLoss++
@@ -282,7 +337,7 @@ func (r *eventRecorder) recordPreparedLocked(state *sourceRecordState, event ses
 			r.store.noteTLSEvent(event.Time)
 		}
 	}
-	return accepted, nil
+	return accepted, notice, evidenceNotice{}, nil
 }
 
 func (r *eventRecorder) close() error {
@@ -355,9 +410,7 @@ func (r *eventRecorder) openssl(source, backend string, target session.Target, e
 	if event.Type == "loss" {
 		reason = "probe_queue_loss"
 		r.store.gap(backend, target.ID, "probe_queue_loss", "events", event.Count)
-		r.store.mu.Lock()
-		r.store.stats.TLSDropped += event.Count
-		r.store.mu.Unlock()
+		r.store.noteTLSDropped(event.Count)
 	}
 	accepted, err := r.recordOutcome(source, backend, target, session.RawEvent{
 		Type:           event.Type,
@@ -482,14 +535,27 @@ func (r *eventRecorder) boundary(generation string, event session.RawEvent) erro
 			r.mu.Unlock()
 			continue
 		}
+		writer := r.writer
+		var notices []evidenceNotice
+		var recordErr error
 		for _, record := range records {
-			if _, err := r.recordPreparedLocked(record.state, record.event, control, record.data, record.loss); err != nil {
-				r.mu.Unlock()
-				return err
+			_, n1, n2, err := r.recordPreparedLocked(record.state, record.event, control, record.data, record.loss)
+			if (n1.reason != "" && n1.count > 0) || n1.failErr != nil {
+				notices = append(notices, n1)
+			}
+			if (n2.reason != "" && n2.count > 0) || n2.failErr != nil {
+				notices = append(notices, n2)
+			}
+			if err != nil {
+				recordErr = err
+				break
 			}
 		}
 		r.mu.Unlock()
-		return nil
+		for _, n := range notices {
+			writer.emitNotice(n)
+		}
+		return recordErr
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -186,6 +187,26 @@ type probeController interface {
 	reap(grace time.Duration) (cleanExit bool, waitErr error)
 }
 
+// ecaptureMapSizePages sizes eCapture's per-CPU perf ring buffer (--mapsize in
+// 4 KiB pages) so total locked perf ring memory across all cores stays within
+// ~25% of --collector-memory-mib (clamped to power-of-2 pages in [16, 1024]).
+func ecaptureMapSizePages(memoryMiB, cpus int) int {
+	if memoryMiB <= 0 {
+		memoryMiB = 256
+	}
+	if cpus <= 0 {
+		cpus = 1
+	}
+	// Budget 1/4 of collector memory across all CPU perf rings (256 pages = 1 MiB).
+	totalPages := (memoryMiB * 256) / 4
+	perCPU := totalPages / cpus
+	pages := 1024
+	for pages > 16 && pages > perCPU {
+		pages >>= 1
+	}
+	return pages
+}
+
 func captureTLS(ctx context.Context, s *Store, p *eventRecorder, bin, lib string, pid, uid int, probeKey string, accepts func(int, string) string, snapshot kernelScopeSnapshot, attached func(), failed ...func(error)) error {
 	localDrainTimeout := drainTimeout
 	localStopTimeout := stopTimeout
@@ -194,7 +215,8 @@ func captureTLS(ctx context.Context, s *Store, p *eventRecorder, bin, lib string
 		return e
 	}
 	defer queue.cleanup()
-	args := []string{"tls", "--libssl", lib, "--mapsize", "1024", "--perf-reorder", "--perf-reorder-lag-ms", "100", "--eventaddr", os.DevNull, "--ecaptureq", queue.listen}
+	mapSize := strconv.Itoa(ecaptureMapSizePages(collectorMemoryMiB, runtime.NumCPU()))
+	args := []string{"tls", "--libssl", lib, "--mapsize", mapSize, "--perf-reorder", "--perf-reorder-lag-ms", "100", "--eventaddr", os.DevNull, "--ecaptureq", queue.listen}
 	if pid > 0 {
 		args = append(args, "-p", strconv.Itoa(pid))
 	} else {
@@ -396,6 +418,8 @@ func consumeTLSProbe(
 	sources := make(map[string]probeSource)
 	var lastPID int
 	var lastIdentityPrefix, lastReportedIdentity string
+	var lastLocalIP, lastLocalEndpoint string
+	var lastLocalPort uint64
 	endReason := "probe_stopped"
 	defer func() {
 		if err := p.boundary(source, session.RawEvent{Type: "end", Reason: endReason}); err != nil {
@@ -578,9 +602,7 @@ func consumeTLSProbe(
 		// the explicit control record. Opening their socket alone does not.
 		markReady()
 		if nums[6] == 0 {
-			s.mu.Lock()
-			s.stats.TLSDropped++
-			s.mu.Unlock()
+			s.noteTLSDropped(1)
 			if !portWarning {
 				s.problem(fmt.Errorf("TLS event lacks socket endpoints; cannot apply port filter"))
 				portWarning = true
@@ -595,9 +617,7 @@ func consumeTLSProbe(
 			id = fields[2]
 		}
 		if bytes.HasPrefix(id, []byte("unknown_")) {
-			s.mu.Lock()
-			s.stats.TLSDropped++
-			s.mu.Unlock()
+			s.noteTLSDropped(1)
 			if !identityWarning {
 				s.problem(fmt.Errorf("TLS probe lacks connection identity; rebuild the bundled eCapture probe"))
 				identityWarning = true
@@ -634,7 +654,12 @@ func consumeTLSProbe(
 		if len(payload) == 0 {
 			kind = "close"
 		}
-		if err := p.record(probe.key, "ecapture", probe.target, session.RawEvent{Type: kind, Connection: key, Direction: direction, Data: payload, Local: net.JoinHostPort(string(fields[5]), strconv.Itoa(int(nums[6]))), Client: client}); err != nil {
+		if nums[6] != lastLocalPort || string(fields[5]) != lastLocalIP {
+			lastLocalIP = string(fields[5])
+			lastLocalPort = nums[6]
+			lastLocalEndpoint = net.JoinHostPort(lastLocalIP, strconv.Itoa(int(nums[6])))
+		}
+		if err := p.record(probe.key, "ecapture", probe.target, session.RawEvent{Type: kind, Connection: key, Direction: direction, Data: payload, Local: lastLocalEndpoint, Client: client}); err != nil {
 			return err
 		}
 	}

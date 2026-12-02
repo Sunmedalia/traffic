@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/Sunmedalia/traffic/internal/session"
@@ -61,18 +62,28 @@ func windowsServiceName(name string) string {
 	}
 }
 
+var (
+	iphlpapiDLL         = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetExtendedTCP  = iphlpapiDLL.NewProc("GetExtendedTcpTable")
+	iisConfigCacheMu    sync.Mutex
+	iisConfigCachePath  string
+	iisConfigCacheMod   int64
+	iisConfigCacheSize  int64
+	iisConfigCacheAll   []int
+	iisConfigCacheHTTPS []int
+)
+
 // Query ownership from the TCP stack rather than guessing service ports.
 func windowsListeningPorts() map[int][]int {
 	result := make(map[int][]int)
-	proc := windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
 	for _, family := range []uint32{windows.AF_INET, windows.AF_INET6} {
 		var size uint32
-		proc.Call(0, uintptr(unsafe.Pointer(&size)), 0, uintptr(family), 3, 0)
+		procGetExtendedTCP.Call(0, uintptr(unsafe.Pointer(&size)), 0, uintptr(family), 3, 0)
 		if size < 4 || size > 16<<20 {
 			continue
 		}
 		buffer := make([]byte, size)
-		status, _, _ := proc.Call(uintptr(unsafe.Pointer(&buffer[0])), uintptr(unsafe.Pointer(&size)), 0, uintptr(family), 3, 0)
+		status, _, _ := procGetExtendedTCP.Call(uintptr(unsafe.Pointer(&buffer[0])), uintptr(unsafe.Pointer(&size)), 0, uintptr(family), 3, 0)
 		if status != 0 {
 			continue
 		}
@@ -121,25 +132,48 @@ func windowsTLSLibrary(pid int) string {
 
 // IIS listeners belong to HTTP.sys, not to the individual worker process.
 // Bindings describe candidate service ports without inventing worker ownership.
-func iisConfigData() []byte {
+func iisBindingPortsCached() (all, https []int) {
 	path := filepath.Join(os.Getenv("SystemRoot"), "System32", "inetsrv", "config", "applicationHost.config")
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, nil
+	}
+	mod, size := info.ModTime().UnixNano(), info.Size()
+	iisConfigCacheMu.Lock()
+	if iisConfigCachePath == path && iisConfigCacheMod == mod && iisConfigCacheSize == size {
+		all = append([]int(nil), iisConfigCacheAll...)
+		https = append([]int(nil), iisConfigCacheHTTPS...)
+		iisConfigCacheMu.Unlock()
+		return all, https
+	}
+	iisConfigCacheMu.Unlock()
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	return data
+	all = parseIISBindingPorts(data, "http", "https")
+	https = parseIISBindingPorts(data, "https")
+	iisConfigCacheMu.Lock()
+	iisConfigCachePath, iisConfigCacheMod, iisConfigCacheSize = path, mod, size
+	iisConfigCacheAll = append([]int(nil), all...)
+	iisConfigCacheHTTPS = append([]int(nil), https...)
+	iisConfigCacheMu.Unlock()
+	return all, https
 }
 
 func iisPorts() []int {
-	return parseIISBindingPorts(iisConfigData(), "http", "https")
+	all, _ := iisBindingPortsCached()
+	return all
 }
 
 func iisHTTPSPorts() []int {
-	return parseIISBindingPorts(iisConfigData(), "https")
+	_, https := iisBindingPortsCached()
+	return https
 }
 
 func iisHasSelectedHTTPSPort(selected map[int]bool) bool {
-	return iisPortsMatchHTTPS(iisPorts(), iisHTTPSPorts(), selected)
+	all, https := iisBindingPortsCached()
+	return iisPortsMatchHTTPS(all, https, selected)
 }
 
 func discoverTargets(root, service string, selectedPID, _ int, library string) []session.Target {

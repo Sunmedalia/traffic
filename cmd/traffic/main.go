@@ -705,7 +705,33 @@ func markHTTPOnly(targets []session.Target) {
 }
 
 func maintain(s *Store) error {
-	return checkDisk(s)
+	return checkDiskFast(s)
+}
+
+// checkDiskFast uses atomic written-byte + in-flight queue counters on 1s ticks
+// so high-rate capture does not repeatedly filepath.Walk hundreds of PCAP
+// segments every second, while still checking filesystem free space each second
+// and reconciling exact directory size via filepath.Walk every 10 seconds.
+func checkDiskFast(s *Store) error {
+	limit := int64(diskLimitMiB) << 20
+	inFlight := int64(s.rawEvidencePendingBytes()) + max(0, s.packetQueuePendingBytes.Load())
+	if s.evidenceWrittenBytes.Load()+inFlight > limit {
+		return errors.New("session exceeds disk budget; capture stopped")
+	}
+	now := time.Now().UnixNano()
+	last := s.lastDiskWalkNano.Load()
+	if last == 0 || now-last >= int64(10*time.Second) {
+		s.lastDiskWalkNano.Store(now)
+		return checkDisk(s)
+	}
+	free, size, err := session.DiskSpace(s.dir)
+	if err != nil {
+		return err
+	}
+	if reserve := diskReserveBytes(size); free < reserve {
+		return fmt.Errorf("less than %d MiB free on the session filesystem (reserve kept for the host); capture stopped", reserve>>20)
+	}
+	return nil
 }
 
 // applyCollectorPriority lowers the collector's scheduling priority and

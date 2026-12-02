@@ -1,6 +1,9 @@
 package main
 
-import "os"
+import (
+	"os"
+	"sync/atomic"
+)
 
 // evidenceStreamWindow is how much evidence is written between page-cache
 // release steps. One window stays in flight while the previous one is released.
@@ -20,13 +23,23 @@ type evidenceFile struct {
 	started  int64
 	released int64
 	disabled bool
+	counter  *atomic.Int64
 }
 
 func newEvidenceFile(f *os.File) *evidenceFile { return &evidenceFile{File: f} }
 
+func newTrackedEvidenceFile(f *os.File, counter *atomic.Int64) *evidenceFile {
+	return &evidenceFile{File: f, counter: counter}
+}
+
 func (f *evidenceFile) Write(p []byte) (int, error) {
 	n, err := f.File.Write(p)
-	f.written += int64(n)
+	if n > 0 {
+		f.written += int64(n)
+		if f.counter != nil {
+			f.counter.Add(int64(n))
+		}
+	}
 	if err == nil && !f.disabled && f.written-f.started >= evidenceStreamWindow {
 		err = f.releaseWritten(false)
 	}

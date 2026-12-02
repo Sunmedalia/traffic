@@ -195,6 +195,43 @@ func linuxLibraryReason(path, probe string) string {
 	}
 	return ""
 }
+
+type fridaVersionCacheEntry struct {
+	checkedAt time.Time
+	reason    string
+}
+
+var (
+	fridaVersionCacheMu sync.Mutex
+	fridaVersionCache   = map[string]fridaVersionCacheEntry{}
+)
+
+func cachedFridaVersionReason(pythonBin string) string {
+	fridaVersionCacheMu.Lock()
+	if entry, ok := fridaVersionCache[pythonBin]; ok && time.Since(entry.checkedAt) < 30*time.Second {
+		fridaVersionCacheMu.Unlock()
+		return entry.reason
+	}
+	fridaVersionCacheMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, pythonBin, "-c", "import frida; print(frida.__version__)").Output()
+	reason := ""
+	if err != nil {
+		reason = "cannot import Frida using configured Python"
+	} else if strings.TrimSpace(string(output)) != "17.5.1" {
+		reason = "Frida version differs from validated 17.5.1"
+	}
+	fridaVersionCacheMu.Lock()
+	if len(fridaVersionCache) > 16 {
+		clear(fridaVersionCache)
+	}
+	fridaVersionCache[pythonBin] = fridaVersionCacheEntry{checkedAt: time.Now(), reason: reason}
+	fridaVersionCacheMu.Unlock()
+	return reason
+}
+
 func windowsProbeDependencyReason(helper string) string {
 	dir := filepath.Dir(helper)
 	script := "openssl-plaintext.js"
@@ -221,16 +258,7 @@ func windowsProbeDependencyReason(helper string) string {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	output, err := exec.CommandContext(ctx, iisPython, "-c", "import frida; print(frida.__version__)").Output()
-	if err != nil {
-		return "cannot import Frida using configured Python"
-	}
-	if strings.TrimSpace(string(output)) != "17.5.1" {
-		return "Frida version differs from validated 17.5.1"
-	}
-	return ""
+	return cachedFridaVersionReason(iisPython)
 }
 
 func (s *Store) checkTarget(target session.Target) captureCheck {

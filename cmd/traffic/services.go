@@ -304,20 +304,26 @@ func captureServices(ctx context.Context, s *Store, p *eventRecorder, bin, libra
 				current[i].State = "unavailable"
 			}
 		}
+		groupsByPID := make(map[int]probeGroup, len(current))
+		for _, t := range current {
+			if eligible[t.ID] {
+				groupsByPID[t.PID] = groupFor(t, kernelScoped)
+			}
+		}
 		mu.Lock()
 		targets = map[int]session.Target{}
 		targetGroups = map[int]probeGroup{}
 		for _, t := range current {
 			if eligible[t.ID] {
 				targets[t.PID] = t
-				targetGroups[t.PID] = groupFor(t, kernelScoped)
+				targetGroups[t.PID] = groupsByPID[t.PID]
 			}
 		}
 		mu.Unlock()
 		wanted := map[probeGroup]bool{}
 		for _, t := range current {
 			if eligible[t.ID] && t.Library != "" {
-				wanted[groupFor(t, kernelScoped)] = true
+				wanted[groupsByPID[t.PID]] = true
 			}
 		}
 		mu.Lock()
@@ -378,7 +384,7 @@ func captureServices(ctx context.Context, s *Store, p *eventRecorder, bin, libra
 			if t.Library == "" {
 				continue
 			}
-			group := groupFor(t, kernelScoped)
+			group := groupsByPID[t.PID]
 			if started[group] != nil {
 				continue
 			}
@@ -466,7 +472,7 @@ func captureServices(ctx context.Context, s *Store, p *eventRecorder, bin, libra
 				continue
 			}
 			if current[i].Library != "" {
-				state := states[groupFor(current[i], kernelScoped)]
+				state := states[groupsByPID[current[i].PID]]
 				if state == "" {
 					state = "starting"
 				}
@@ -526,9 +532,10 @@ func listeningPortsSnapshot(root, dir string, tables map[string]map[string]int) 
 		}
 	}
 	found := map[int]bool{}
-	fds, _ := filepath.Glob(filepath.Join(dir, "fd", "*"))
-	for _, fd := range fds {
-		target, _ := os.Readlink(fd)
+	fdDir := filepath.Join(dir, "fd")
+	entries, _ := os.ReadDir(fdDir)
+	for _, entry := range entries {
+		target, _ := os.Readlink(filepath.Join(fdDir, entry.Name()))
 		if inode, ok := strings.CutPrefix(target, "socket:["); ok {
 			if port, ok := listeners[strings.TrimSuffix(inode, "]")]; ok {
 				found[port] = true

@@ -134,6 +134,20 @@ func splitWinDivertBatch(buf []byte, recvLen uint32, addrBuf []byte, addrLen uin
 const winDivertBatchChannelCap = 256
 const winDivertBatchBudgetBytes = 32 << 20
 
+func winDivertBatchBudget() int64 {
+	if collectorMemoryMiB <= 0 {
+		return winDivertBatchBudgetBytes
+	}
+	budget := int64(collectorMemoryMiB) << 20 / 8
+	if budget < 4<<20 {
+		budget = 4 << 20
+	}
+	if budget > winDivertBatchBudgetBytes {
+		budget = winDivertBatchBudgetBytes
+	}
+	return budget
+}
+
 type winDivertQueuedBatch struct {
 	packets []winDivertBatchPacket
 	bytes   int64
@@ -163,7 +177,8 @@ func (h *winDivertBatchQueue) queueBatch(packets []winDivertBatchPacket) bool {
 	for _, p := range packets {
 		batch.bytes += int64(len(p.data))
 	}
-	for h.batchBytes.Load() > 0 && h.batchBytes.Load()+batch.bytes > winDivertBatchBudgetBytes {
+	budget := winDivertBatchBudget()
+	for h.batchBytes.Load() > 0 && h.batchBytes.Load()+batch.bytes > budget {
 		select {
 		case <-h.batchSpace:
 		case <-h.abortCh:
