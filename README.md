@@ -44,12 +44,12 @@
 
 ```mermaid
 flowchart LR
-    A[目标服务<br/>Nginx / Apache / Tomcat / IIS] -->|网络包 / 明文探针| B[traffic capture]
-    B --> C[(只读原始会话<br/>PCAP · TLS 事件 · status)]
-    C -->|复制到分析机| D[traffic-console analyze]
-    D --> E[(reconstruction + analysis<br/>不可变 SQLite)]
-    E --> F[终端 TUI · Web · JSON]
-    E --> G[证据 ZIP + SHA-256]
+    A["目标服务（Nginx / Apache / Tomcat / IIS）"] -->|"网络包 / 明文探针"| B["traffic capture"]
+    B --> C[("只读原始会话：PCAP · TLS · status")]
+    C -->|"复制到分析机"| D["traffic-console analyze"]
+    D --> E[("reconstruction + analysis 不可变 SQLite")]
+    E --> F["终端 TUI · Web · JSON"]
+    E --> G["证据 ZIP + SHA-256"]
 ```
 
 > [!IMPORTANT]
@@ -123,13 +123,14 @@ sudo ./traffic doctor
 
 ```bash
 sudo apt-get update && sudo apt-get install -y build-essential libpcap-dev git
-git clone --branch v0.1.8 https://github.com/Sunmedalia/traffic.git
+# 默认克隆 main 分支（含 Engine 9 双库分离与可选 FTS5）；需对应已发布版本时可加 --branch v0.1.8
+git clone https://github.com/Sunmedalia/traffic.git
 cd traffic
 ./scripts/build-linux.sh
 ```
 
 - **macOS 仅构建分析器**：`go build -o bin/traffic-console ./cmd/traffic-console`
-- **启用 SQLite FTS5 trigram 关键词检索加速**（可选）：`go build -tags fts5 -o bin/traffic-console ./cmd/traffic-console`
+- **启用 SQLite FTS5 trigram 关键词检索加速**（`main` 分支可选）：`go build -tags fts5 -o bin/traffic-console ./cmd/traffic-console`
 - 更多平台交叉编译与探针构建说明见 [分平台构建](docs/guide.md#构建分平台)。
 
 </details>
