@@ -46,7 +46,8 @@ type analysisReport struct {
 	Transactions      uint64        `json:"transactions"`
 	Alerts            uint64        `json:"alerts"`
 	RulesSHA256       string        `json:"rules_sha256"`
-	Rules             []Rule        `json:"rules"`
+	Rules             []Rule        `json:"rules,omitempty"`
+	RuleCount         int           `json:"rule_count,omitempty"`
 	ScanWindow        time.Duration `json:"scan_window_ns"`
 	ScanPaths         int           `json:"scan_paths"`
 	Source            string        `json:"source_signature"`

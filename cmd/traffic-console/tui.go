@@ -99,6 +99,9 @@ type tuiBodies struct {
 type tuiModel struct {
 	ctx                                  context.Context
 	store                                *Store
+	reader                               *tuiStoreSlot
+	cache                                *tuiViewCache
+	contentGen                           uint64
 	refresh                              time.Duration
 	rulesDir                             string
 	filter                               tuiFilter
@@ -214,6 +217,25 @@ func (m tuiModel) modal() bool {
 	return m.form != nil || m.export != nil || m.analysis != nil && m.analysis.open || m.searchInput != nil || m.decoder != nil && m.decoder.capturing()
 }
 
+func (m *tuiModel) ensureCache() *tuiViewCache {
+	if m.cache == nil {
+		m.cache = &tuiViewCache{}
+	}
+	return m.cache
+}
+
+func (m *tuiModel) close() {
+	owned := false
+	if m.reader != nil {
+		owned = m.reader.owns(m.store)
+		m.reader.close()
+		m.reader = nil
+	}
+	if !owned && m.store != nil && m.store.db != nil {
+		m.store.db.Close()
+	}
+}
+
 func (m *tuiModel) load() tea.Cmd {
 	if m.busy {
 		m.pending = true
@@ -222,6 +244,7 @@ func (m *tuiModel) load() tea.Cmd {
 	m.busy = true
 	m.pending = false
 	version, filter, page, alertsOnly, detailID := m.version, m.filter, m.page, m.tab == tabAlerts, m.detailID
+	skipList := !m.listTab() && !m.details
 	var prevDetailMeta *tuiDetailMeta
 	if m.forceDetail {
 		m.forceDetail = false
@@ -231,7 +254,7 @@ func (m *tuiModel) load() tea.Cmd {
 	}
 	var anchor *tuiRow
 	// Once the cursor leaves the newest row, anchor the page so rows stop moving.
-	if !m.following() && !m.stale && m.snapshot.Page == page && len(m.snapshot.Rows) > 0 {
+	if !skipList && !m.following() && !m.stale && m.snapshot.Page == page && len(m.snapshot.Rows) > 0 {
 		row := m.snapshot.Rows[0]
 		anchor = &row
 	}
@@ -241,16 +264,30 @@ func (m *tuiModel) load() tea.Cmd {
 	timelineKey := m.timelineScope()
 	wantTimeline := timelineKey != "" && (timelineKey != m.timelineKey || m.timeline == nil || time.Since(m.timelineAt) >= tuiSummaryInterval)
 	timelineFilter := m.filter
-	rootCtx, store := m.ctx, m.store
+	rootCtx, store, reader := m.ctx, m.store, m.reader
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(rootCtx, 3*time.Second)
 		defer cancel()
-		fresh, err := openStoreSingle(store.dir)
-		if err != nil {
-			return tuiLoaded{Version: version, Err: err}
+		var fresh *Store
+		var release func()
+		var err error
+		if reader != nil {
+			fresh, release, err = reader.acquire()
+			if err != nil {
+				return tuiLoaded{Version: version, Err: err}
+			}
+			defer release()
+		} else {
+			if store == nil {
+				return tuiLoaded{Version: version, Err: fmt.Errorf("会话未打开")}
+			}
+			fresh, err = openStoreSingle(store.dir)
+			if err != nil {
+				return tuiLoaded{Version: version, Err: err}
+			}
+			defer fresh.db.Close()
 		}
-		defer fresh.db.Close()
-		snapshot, err := loadTUISnapshotWithMeta(ctx, fresh, filter, alertsOnly, page, detailID, prevDetailMeta, anchor)
+		snapshot, err := loadTUISnapshotOptions(ctx, fresh, filter, alertsOnly, page, detailID, prevDetailMeta, anchor, snapshotOptions{pageSize: 100, skipList: skipList})
 		result := tuiLoaded{Version: version, Snapshot: snapshot, Err: err}
 		if err == nil && wantSummary {
 			result.Summary, result.Err = loadTUISummary(ctx, fresh, summaryFilter)
@@ -312,6 +349,7 @@ func (m *tuiModel) resizeSoon() tea.Cmd {
 }
 
 func (m *tuiModel) updateContent() {
+	m.ensureCache()
 	started := time.Now()
 	width := m.viewport.Width()
 	var lines []string
@@ -324,6 +362,7 @@ func (m *tuiModel) updateContent() {
 	}
 	m.viewport.SetContentLines(lines)
 	m.findSearchLines(lines)
+	m.contentGen++
 	m.wrapStale = false
 	m.contentCost = time.Since(started)
 }
@@ -441,6 +480,7 @@ func (m *tuiModel) refreshNow() tea.Cmd {
 }
 
 func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	m.ensureCache()
 	model, cmd := m.update(msg)
 	m.keepListCursor()
 	return model, cmd
@@ -531,6 +571,15 @@ func (m *tuiModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *tuiModel) applySnapshot(snapshot tuiSnapshot) {
+	if snapshot.ListSkipped {
+		m.snapshot.Stats = snapshot.Stats
+		m.snapshot.StatusWarning = snapshot.StatusWarning
+		m.errorText = ""
+		if m.tab == tabHealth && !m.details {
+			m.updateContent()
+		}
+		return
+	}
 	before, wasMissing := m.snapshot.Detail, m.snapshot.DetailMissing
 	unchanged := snapshot.DetailUnchanged && before != nil && before.ID == m.detailID
 	if unchanged {

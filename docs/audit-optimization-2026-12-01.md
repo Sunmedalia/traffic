@@ -109,9 +109,12 @@
   - 修复：为构建文件配排他 `.lock` 伴生锁使后续发布可立即回收崩溃残留构建（保留无锁旧构建 24h 宽限期），发布换名后 `syncDir` 刷目录并自动回收无引用的 `reconstruction-*.sqlite`；已加 `TestLockedBuildCleanedImmediatelyAfterCrashWhileActiveSurvives`。
 
 ### P1-4. TUI & Web 响应性能
-- [ ] **TUI 复用带 revision 校验的单 SQLite 连接**（消除每 1s tick/按键开关 5 连接）、跳过非列表页的 100 行查询、为概览/时间线增加完成态缓存与 `sessionBrowser` `discoveryCache`：`cmd/traffic-console/tui.go:235-265`、`cmd/traffic-console/tui_overview.go:42-84`、`cmd/traffic-console/browser.go:406`
-- [ ] **TUI Decoder 探测窗口对齐 4 KiB 并缓存结果，限制纯文本预览长度，缓存 `zones`/`paramGroups`/`timelineColumns`**：`cmd/traffic-console/tui_decoder.go:115-250, 561-645`、`cmd/traffic-console/tui_mouse.go`、`cmd/traffic-console/tui_params.go`
-- [ ] **Web 限制详情返回预览上限、释放 `state.decoder`/会话缓存内存泄漏、加 `AbortController`、避免无效 `sid` 清空 `discoveryCache`、精简 `handleAnalysisStatus` 历史负载**：`cmd/traffic-console/web.go:491, 754-771`、`cmd/traffic-console/web/app.js`、`cmd/traffic-console/web/decoder.js`、`cmd/traffic-console/web_analysis.go:111-119`
+- [x] **TUI 复用带 revision 校验的单 SQLite 连接**（消除每 1s tick/按键开关 5 连接）、跳过非列表页的 100 行查询、为概览/时间线增加完成态缓存与 `sessionBrowser` `discoveryCache`：`cmd/traffic-console/tui.go`、`cmd/traffic-console/tui_store.go`、`cmd/traffic-console/tui_overview.go`、`cmd/traffic-console/browser.go`
+  - 修复：新增 `tuiStoreSlot` 单连接复用槽（无本地分析的实时 WAL 会话按 `os.SameFile`+`manifest.json` 复用，带分析/原始会话按 `storeRevision` 校验并在变更时安全切换关闭旧库）、非列表页通过 `skipList` 跳过 100 行列表查询、新增 `tuiOverviewCache`/`tuiTimelineCache` 完成态缓存与 `sessionBrowser.discovery` 复用；已加 `TestTUIStoreSlotReusesSingleConnectionAndReopensOnRevisionChange`、`TestTUILoadSkipsListQueryOnNonListTabs`、`TestTUIOverviewAndTimelineFinishedSessionCache`、`TestSessionBrowserUsesDiscoveryCache`。
+- [x] **TUI Decoder 探测窗口对齐 4 KiB 并缓存结果，限制纯文本预览长度，缓存 `zones`/`paramGroups`/`timelineColumns`**：`cmd/traffic-console/tui_decoder.go`、`cmd/traffic-console/tui_mouse.go`、`cmd/traffic-console/tui_view.go`、`cmd/traffic-console/tui_params.go`、`cmd/traffic-console/tui_timeline.go`
+  - 修复：Decoder 探测统一限制为 4 KiB 并做 UTF-8/Base64(4 字节)/Hex(2 字节) 对齐，`tuiDecoder` 缓存 `applies`/`looksBinary` 结果并在变更步骤时失效、纯文本预览限 256 KiB；新增 `tuiViewCache` 缓存 `zones`（`View()` 直接复用、拖动时间线/滚动条缓存几何坐标零重渲染）、`paramGroups` 与 `timelineColumns`；已加 `TestTUIDecoderProbeAlignmentCacheAndPreviewCap`、`TestTUIViewCachesZonesParamGroupsAndTimelineColumns`。
+- [x] **Web 限制详情返回预览上限、释放 `state.decoder`/会话缓存内存泄漏、加 `AbortController`、避免无效 `sid` 清空 `discoveryCache`、精简 `handleAnalysisStatus` 历史负载**：`cmd/traffic-console/web.go`、`cmd/traffic-console/analyze.go`、`cmd/traffic-console/web_analysis.go`、`cmd/traffic-console/web/app.js`、`cmd/traffic-console/web/decoder.js`、`cmd/traffic-console/web/analysis.js`、`cmd/traffic-console/web/rules.js`
+  - 修复：`w.store` 未知 `sid` 改用 `discover(ctx, false)` 不清空 `discoveryCache`；`handleDetail` 限制请求/响应/解压正文预览上限为 256 KiB（UTF-8 安全截断并保留完整导出）；`web_analysis.go` 以 `slimAnalysisReport`（带 `rule_count`）剥离历史 `Rules`/`Reconstruction`；前端按槽接入 `AbortController` 取消过期请求、在关详情/切会话/登出时释放 `state.decoder` 与会话缓存并限 Decoder 步数与 256 KiB 文本预览；已加 `TestWebInvalidSIDDoesNotClearDiscoveryCache`、`TestWebHandleDetailCapsOversizedPreview`、`TestWebAnalysisStatusSlimsHistoryReports` 与 `scripts/web/test-decoder.cjs` 回归测试。
 
 ---
 

@@ -110,6 +110,9 @@ const DECODERS = [
 ];
 
 const MAX_DECODE_PROBE = 4096;
+const MAX_DECODE_STEPS = 16;
+const MAX_DECODE_TEXT_PREVIEW = 256 << 10;
+const MAX_BINARY_SAMPLE = 65536;
 
 // Cheap synchronous check used to dim decoders that would fail or change nothing.
 function decoderApplies(decoder, bytes, text) {
@@ -139,13 +142,20 @@ function decoderApplies(decoder, bytes, text) {
 
 function looksBinary(bytes) {
   if (!bytes.length) return false;
-  const text = utf8Out.decode(bytes);
+  const sample = bytes.length > MAX_BINARY_SAMPLE ? bytes.subarray(0, MAX_BINARY_SAMPLE) : bytes;
+  const text = new TextDecoder('utf-8').decode(sample, { stream: sample.length < bytes.length });
   let odd = 0;
   for (const c of text) {
     const code = c.codePointAt(0);
     if (code === 0xfffd || (code < 32 && code !== 9 && code !== 10 && code !== 13)) odd++;
   }
   return odd / Math.max(1, text.length) > 0.1;
+}
+
+function previewUtf8(bytes, limit = MAX_DECODE_TEXT_PREVIEW) {
+  if (bytes.length <= limit) return { text: utf8Out.decode(bytes), truncated: false };
+  const text = new TextDecoder('utf-8').decode(bytes.subarray(0, limit), { stream: true });
+  return { text, truncated: true };
 }
 
 function hexDump(bytes) {
@@ -212,6 +222,7 @@ async function applyDecoder(key) {
   const d = currentDecoder();
   const last = d.steps[d.steps.length - 1];
   try {
+    if (d.steps.length >= MAX_DECODE_STEPS) throw new Error(`解码步骤最多保留 ${MAX_DECODE_STEPS} 步，请先撤销或重新选择来源`);
     const bytes = await decoder.run(last.bytes, utf8Out.decode(last.bytes));
     if (bytes.length === last.bytes.length && bytes.every((b, i) => b === last.bytes[i])) throw new Error('解码后内容没有变化');
     d.steps.push({ label: decoder.label, bytes });
@@ -227,10 +238,17 @@ function decoderOutput(d) {
   return utf8Out.decode(d.steps[d.steps.length - 1].bytes);
 }
 
+function stepApplies(step, previewText) {
+  if (!step.applies) {
+    step.applies = DECODERS.map((item) => decoderApplies(item, step.bytes, previewText));
+  }
+  return step.applies;
+}
+
 function renderDecoder(data, needles) {
   const d = currentDecoder();
   const last = d.steps[d.steps.length - 1];
-  const text = utf8Out.decode(last.bytes);
+  const { text, truncated } = previewUtf8(last.bytes);
   const sources = decodeSources(data);
   const sourceSelect = h('select', { class: 'decoder-source', 'aria-label': '选择要解码的内容' },
     sources.some((s) => s.label === d.label) ? null : h('option', { value: '' }, d.label),
@@ -246,9 +264,12 @@ function renderDecoder(data, needles) {
     d.label = '手动输入';
     d.steps = [{ label: '原文', bytes: utf8In.encode(d.input) }];
     d.error = '';
+    d.hex = false;
     renderDetail();
   });
-  const binary = looksBinary(last.bytes);
+  if (last.binary == null) last.binary = looksBinary(last.bytes);
+  const binary = last.binary;
+  const applies = stepApplies(last, text);
   return h('div', { class: 'decoder' },
     h('div', { class: 'decoder-row' }, h('span', { class: 'muted' }, '来源'), sourceSelect,
       h('span', { class: 'muted' }, `${number(utf8In.encode(d.input).length)} 字节`)),
@@ -258,9 +279,9 @@ function renderDecoder(data, needles) {
       h('button', { type: 'button', class: 'step', 'aria-current': i === d.steps.length - 1 ? 'step' : null, title: i === d.steps.length - 1 ? '当前结果' : '回到这一步', onclick: () => { d.steps = d.steps.slice(0, i + 1); d.error = ''; d.hex = looksBinary(d.steps[i].bytes); renderDetail(); } }, step.label)])),
     h('div', { class: 'decoder-actions' },
       h('span', { class: 'muted' }, d.steps.length > 1 ? '继续解码：' : '解码为：'),
-      DECODERS.map((item) => h('button', { type: 'button', class: decoderApplies(item, last.bytes, text) ? 'fits' : '', title: item.title, onclick: () => applyDecoder(item.key) }, item.label)),
+      DECODERS.map((item, idx) => h('button', { type: 'button', class: applies[idx] ? 'fits' : '', title: item.title, onclick: () => applyDecoder(item.key) }, item.label)),
       h('span', { class: 'spacer' }),
-      d.steps.length > 1 ? h('button', { type: 'button', class: 'ghost', title: '撤销最后一步', onclick: () => { d.steps.pop(); d.error = ''; renderDetail(); } }, '撤销') : null),
+      d.steps.length > 1 ? h('button', { type: 'button', class: 'ghost', title: '撤销最后一步', onclick: () => { d.steps.pop(); d.error = ''; d.hex = looksBinary(d.steps[d.steps.length - 1].bytes); renderDetail(); } }, '撤销') : null),
     d.error ? h('div', { class: 'decoder-error' }, d.error) : null,
     h('div', { class: 'decoder-out-head' },
       h('h3', {}, d.steps.length > 1 ? `结果 · ${d.steps.length - 1} 步` : '原文'),
@@ -268,7 +289,7 @@ function renderDecoder(data, needles) {
       binary ? h('span', { class: 'pill warn' }, '含二进制') : null,
       h('span', { class: 'spacer' }),
       h('label', { class: 'check' }, (() => { const box = h('input', { type: 'checkbox', checked: d.hex ? true : null }); box.addEventListener('change', () => { d.hex = box.checked; renderDetail(); }); return box; })(), '十六进制')),
-    h('pre', { class: 'decoder-out' }, d.hex ? hexDump(last.bytes) : marked(text, needles)),
+    h('pre', { class: 'decoder-out' }, d.hex ? hexDump(last.bytes) : [marked(text, needles), truncated ? `\n… 共 ${number(last.bytes.length)} 字节，仅显示前 256 KiB` : null]),
     h('p', { class: 'hint' }, '高亮的按钮表示当前结果可以用这种方式解码。解码只在浏览器中进行，不改动采集数据。'));
 }
 
@@ -359,11 +380,13 @@ function renderDetail() {
     const cookies = request ? rawPairs(headerValue(request, 'cookie'), /;\s*/) : [];
     const pane = (key, title, content, copyButton) => h('section', { class: 'message-pane', 'data-active': String(tab === key), 'aria-label': title },
       h('div', { class: 'message-label' }, h('h3', {}, title), copyButton), content);
+    const previewNote = (truncated, total) => truncated ? h('p', { class: 'hint' }, `仅预览前 256 KiB（共 ${number(total)} 字节），完整内容请使用“导出证据”。`) : null;
     set(body, h('div', { class: 'message-pair' },
       pane('request', '请求',
-        request ? [httpView(data.request_text, needles), paramsBlock('表单参数（原文）', form, needles, '表单参数'),
+        request ? [httpView(data.request_text, needles), previewNote(data.request_preview_truncated, data.request_bytes),
+          paramsBlock('表单参数（原文）', form, needles, '表单参数'),
           paramsBlock('Cookie（原文）', cookies, needles, 'Cookie')] : h('p', { class: 'hint' }, '没有保存请求内容。')),
-      pane('response', '响应', data.response_text ? httpView(data.response_text, [])
+      pane('response', '响应', data.response_text ? [httpView(data.response_text, []), previewNote(data.response_preview_truncated, data.response_bytes)]
         : h('p', { class: 'hint' }, t.status ? '没有保存响应内容。' : '还没有采集到响应。会话仍在采集时，响应到达后会自动出现。'),
         data.response_text ? h('button', { type: 'button', class: 'mini', onclick: () => copyText(data.response_text, '响应') }, '复制响应') : null)));
     body.querySelectorAll('.message-pane').forEach((pane, i) => { pane.scrollTop = messageScroll[i] || 0; });

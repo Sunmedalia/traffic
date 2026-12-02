@@ -68,8 +68,169 @@ type tuiSnapshot struct {
 	DetailMeta      *tuiDetailMeta
 	DetailUnchanged bool
 	DetailMissing   bool
+	// ListSkipped is true when a non-list page refreshed status without
+	// querying a page of rows from entries.
+	ListSkipped bool
 	// Newer counts matching records above an anchored first row.
 	Newer int
+}
+
+// tuiStoreState fingerprints the files that affect how openStoreSingle opens a
+// session. For live sessions without an attached analysis database, SQLite WAL
+// mode exposes new commits on the existing reader without reopening; we only
+// reopen if index.sqlite is replaced, manifest.json changes, or analysis files
+// appear. When an analysis database or raw session is active, full
+// storeRevision equality is required.
+type tuiStoreState struct {
+	hasAnalysis bool
+	fullRev     string
+	indexInfo   os.FileInfo
+	manifestKey string
+}
+
+func probeTUIStoreState(dir string) tuiStoreState {
+	if rawSession(dir) || analysisExists(dir) {
+		return tuiStoreState{hasAnalysis: true, fullRev: storeRevision(dir)}
+	}
+	st := tuiStoreState{}
+	if info, err := os.Stat(filepath.Join(dir, "index.sqlite")); err == nil {
+		st.indexInfo = info
+	}
+	if info, err := os.Stat(filepath.Join(dir, "manifest.json")); err == nil {
+		st.manifestKey = fmt.Sprintf("%d:%d", info.Size(), info.ModTime().UnixNano())
+	}
+	return st
+}
+
+func (a tuiStoreState) matches(b tuiStoreState, s *Store) bool {
+	if s == nil || !s.reader || s.db == nil {
+		return false
+	}
+	if s.analysis != nil || s.analysisPath != "" || a.hasAnalysis || b.hasAnalysis {
+		return a.hasAnalysis && b.hasAnalysis && a.fullRev != "" && a.fullRev == b.fullRev
+	}
+	if a.indexInfo == nil || b.indexInfo == nil || !os.SameFile(a.indexInfo, b.indexInfo) {
+		return false
+	}
+	return a.manifestKey == b.manifestKey
+}
+
+type heldTUIStore struct {
+	store   *Store
+	state   tuiStoreState
+	refs    int
+	evicted bool
+}
+
+// tuiStoreSlot keeps one reusable single-connection reader for an open TUI
+// session and reopens it only when the session's revision state changes.
+type tuiStoreSlot struct {
+	mu      sync.Mutex
+	dir     string
+	owned   *Store
+	current *heldTUIStore
+	closed  bool
+	opens   int
+}
+
+func newTUIStoreSlot(dir string, initial *Store, state tuiStoreState) *tuiStoreSlot {
+	slot := &tuiStoreSlot{dir: dir}
+	if initial != nil && initial.reader && initial.db != nil {
+		slot.owned = initial
+		slot.current = &heldTUIStore{store: initial, state: state}
+	}
+	return slot
+}
+
+func (slot *tuiStoreSlot) owns(s *Store) bool {
+	return slot != nil && s != nil && slot.owned == s
+}
+
+func (slot *tuiStoreSlot) acquire() (*Store, func(), error) {
+	probe := probeTUIStoreState(slot.dir)
+	slot.mu.Lock()
+	if slot.closed {
+		slot.mu.Unlock()
+		return nil, nil, context.Canceled
+	}
+	if cur := slot.current; cur != nil && cur.state.matches(probe, cur.store) {
+		cur.refs++
+		slot.mu.Unlock()
+		return cur.store, slot.releaseOnce(cur), nil
+	}
+	slot.mu.Unlock()
+
+	fresh, err := openStoreSingle(slot.dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if (fresh.analysis != nil || fresh.analysisPath != "") && !probe.hasAnalysis {
+		probe = probeTUIStoreState(slot.dir)
+	}
+	var toClose *sql.DB
+	slot.mu.Lock()
+	if slot.closed {
+		slot.mu.Unlock()
+		fresh.db.Close()
+		return nil, nil, context.Canceled
+	}
+	slot.opens++
+	if old := slot.current; old != nil {
+		old.evicted = true
+		if old.refs == 0 {
+			toClose = old.store.db
+		}
+	}
+	cur := &heldTUIStore{store: fresh, state: probe, refs: 1}
+	slot.current = cur
+	slot.mu.Unlock()
+	if toClose != nil {
+		toClose.Close()
+	}
+	return fresh, slot.releaseOnce(cur), nil
+}
+
+func (slot *tuiStoreSlot) releaseOnce(entry *heldTUIStore) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			var toClose *sql.DB
+			slot.mu.Lock()
+			entry.refs--
+			if entry.evicted && entry.refs == 0 {
+				toClose = entry.store.db
+			}
+			slot.mu.Unlock()
+			if toClose != nil {
+				toClose.Close()
+			}
+		})
+	}
+}
+
+func (slot *tuiStoreSlot) close() {
+	if slot == nil {
+		return
+	}
+	var toClose *sql.DB
+	slot.mu.Lock()
+	slot.closed = true
+	if cur := slot.current; cur != nil {
+		slot.current = nil
+		cur.evicted = true
+		if cur.refs == 0 {
+			toClose = cur.store.db
+		}
+	}
+	slot.mu.Unlock()
+	if toClose != nil {
+		toClose.Close()
+	}
+}
+
+func tuiSessionFinished(dir string) bool {
+	status, _ := readTUIStatus(dir)
+	return status.State != "" && status.State != "running" && status.State != "starting" && status.State != "stale"
 }
 
 // severityRank orders levels so a severity filter means "at least".
@@ -258,6 +419,7 @@ func readTUIStatus(dir string) (Stats, string) {
 type snapshotOptions struct {
 	pageSize      int
 	skipNewer     bool
+	skipList      bool
 	hasKnownCount bool
 	knownCount    int
 	beforeTime    string
@@ -315,65 +477,73 @@ func loadTUISnapshotOptions(ctx context.Context, s *Store, filter tuiFilter, ale
 		}
 		result.StatusWarning += s.analysisNote
 	}
+	if opts.skipList && detailID == "" {
+		result.ListSkipped = true
+		return result, nil
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return result, err
 	}
 	defer tx.Rollback()
-	where, args := filter.whereWith(alertsOnly, s.caps)
-	if opts.hasKnownCount {
-		result.Count = opts.knownCount
+	if opts.skipList {
+		result.ListSkipped = true
 	} else {
-		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM entries WHERE "+where, args...).Scan(&result.Count); err != nil {
-			return result, err
-		}
-	}
-	maxPage := (max(result.Count, 1) - 1) / pageSize
-	result.Page = max(0, min(page, maxPage))
-	query := `SELECT id,time,client,method,host,url,status,incomplete,truncated,
- CASE severity WHEN 3 THEN 'high' WHEN 2 THEN 'medium' WHEN 1 THEN 'low' ELSE '' END,rule
- FROM entries WHERE ` + where + ` ORDER BY time DESC,id DESC LIMIT ? OFFSET ?`
-	offset := result.Page * pageSize
-	if opts.beforeTime != "" && opts.beforeID != "" {
-		// Keyset pagination avoids O(OFFSET) scans on deep pages.
-		query = strings.Replace(query, " ORDER BY time DESC,id DESC", " AND (entries.time<? OR (entries.time=? AND entries.id<?)) ORDER BY time DESC,id DESC", 1)
-		args = append(args, opts.beforeTime, opts.beforeTime, opts.beforeID)
-		offset = 0
-	} else if anchor != nil && result.Page == page {
-		if !opts.skipNewer {
-			newerArgs := append(append([]any{}, args...), anchor.Time, anchor.Time, anchor.ID)
-			if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM entries WHERE "+where+" AND (entries.time>? OR (entries.time=? AND entries.id>?))", newerArgs...).Scan(&result.Newer); err != nil {
+		where, args := filter.whereWith(alertsOnly, s.caps)
+		if opts.hasKnownCount {
+			result.Count = opts.knownCount
+		} else {
+			if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM entries WHERE "+where, args...).Scan(&result.Count); err != nil {
 				return result, err
 			}
 		}
-		query = strings.Replace(query, " ORDER BY time DESC,id DESC", " AND (entries.time<? OR (entries.time=? AND entries.id<=?)) ORDER BY time DESC,id DESC", 1)
-		args = append(args, anchor.Time, anchor.Time, anchor.ID)
-		offset = 0
-	}
-	pageArgs := append(append([]any{}, args...), pageSize, offset)
-	rows, err := tx.QueryContext(ctx, query, pageArgs...)
-	if err != nil {
-		return result, err
-	}
-	for rows.Next() {
-		var row tuiRow
-		if err = rows.Scan(&row.ID, &row.Time, &row.Client, &row.Method, &row.Host, &row.URL, &row.Status, &row.Incomplete, &row.Truncated, &row.Severity, &row.Rule); err != nil {
-			rows.Close()
+		maxPage := (max(result.Count, 1) - 1) / pageSize
+		result.Page = max(0, min(page, maxPage))
+		query := `SELECT id,time,client,method,host,url,status,incomplete,truncated,
+ CASE severity WHEN 3 THEN 'high' WHEN 2 THEN 'medium' WHEN 1 THEN 'low' ELSE '' END,rule
+ FROM entries WHERE ` + where + ` ORDER BY time DESC,id DESC LIMIT ? OFFSET ?`
+		offset := result.Page * pageSize
+		if opts.beforeTime != "" && opts.beforeID != "" {
+			// Keyset pagination avoids O(OFFSET) scans on deep pages.
+			query = strings.Replace(query, " ORDER BY time DESC,id DESC", " AND (entries.time<? OR (entries.time=? AND entries.id<?)) ORDER BY time DESC,id DESC", 1)
+			args = append(args, opts.beforeTime, opts.beforeTime, opts.beforeID)
+			offset = 0
+		} else if anchor != nil && result.Page == page {
+			if !opts.skipNewer {
+				newerArgs := append(append([]any{}, args...), anchor.Time, anchor.Time, anchor.ID)
+				if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM entries WHERE "+where+" AND (entries.time>? OR (entries.time=? AND entries.id>?))", newerArgs...).Scan(&result.Newer); err != nil {
+					return result, err
+				}
+			}
+			query = strings.Replace(query, " ORDER BY time DESC,id DESC", " AND (entries.time<? OR (entries.time=? AND entries.id<=?)) ORDER BY time DESC,id DESC", 1)
+			args = append(args, anchor.Time, anchor.Time, anchor.ID)
+			offset = 0
+		}
+		pageArgs := append(append([]any{}, args...), pageSize, offset)
+		rows, err := tx.QueryContext(ctx, query, pageArgs...)
+		if err != nil {
 			return result, err
 		}
-		result.Rows = append(result.Rows, row)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return result, err
-	}
-	if anchor != nil && opts.beforeTime == "" && len(result.Rows) == 0 && result.Count > 0 {
-		// Retention can remove the entire anchored tail while newer pages remain.
-		if err := tx.Rollback(); err != nil {
+		for rows.Next() {
+			var row tuiRow
+			if err = rows.Scan(&row.ID, &row.Time, &row.Client, &row.Method, &row.Host, &row.URL, &row.Status, &row.Incomplete, &row.Truncated, &row.Severity, &row.Rule); err != nil {
+				rows.Close()
+				return result, err
+			}
+			result.Rows = append(result.Rows, row)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
 			return result, err
 		}
-		return loadTUISnapshotOptions(ctx, s, filter, alertsOnly, result.Page, detailID, prevMeta, nil, opts)
+		if anchor != nil && opts.beforeTime == "" && len(result.Rows) == 0 && result.Count > 0 {
+			// Retention can remove the entire anchored tail while newer pages remain.
+			if err := tx.Rollback(); err != nil {
+				return result, err
+			}
+			return loadTUISnapshotOptions(ctx, s, filter, alertsOnly, result.Page, detailID, prevMeta, nil, opts)
+		}
 	}
 	if detailID != "" {
 		var meta tuiDetailMeta
@@ -462,8 +632,7 @@ func loadTUISummary(ctx context.Context, s *Store, filter tuiFilter) (*tuiSummar
 		defer fresh.db.Close()
 		s = fresh
 	}
-	status, _ := readTUIStatus(s.dir)
-	finished := status.State != "" && status.State != "running" && status.State != "starting" && status.State != "stale"
+	finished := tuiSessionFinished(s.dir)
 	var revision string
 	cacheKey := tuiSummaryCacheKey{dir: s.dir, filter: filter}
 	if finished {

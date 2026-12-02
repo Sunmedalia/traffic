@@ -187,6 +187,188 @@ func tuiButton(key, label string) string {
 	return tuiHit("key:"+key, tuiAccent.Render("[ "+label+" ]"))
 }
 
+type tuiParamsKey struct {
+	detail *Transaction
+	id     string
+	url    string
+	reqLen int
+}
+
+type tuiTimelineColsKey struct {
+	data        *sessionTimeline
+	width       int
+	total       int
+	granularity int
+	bucketCount int
+	first       string
+	last        string
+}
+
+type tuiZoneKey struct {
+	width, height     int
+	tab, alertView    int
+	page, selected    int
+	listTop           int
+	details           bool
+	detailTab         int
+	detailID          string
+	msgLayout         int
+	listShare         int
+	listRatio         int
+	colWidths         [tuiColCount]int
+	splitDrag         bool
+	help              bool
+	helpTop           int
+	stale             bool
+	raw, metaOpen     bool
+	noMouse, paused   bool
+	useUTC            bool
+	timelineFocus     bool
+	timelineAnchor    int
+	block             int
+	blockSelected     [blockCount]int
+	aggSelected       [viewList]int
+	paramSelected     int
+	filter            tuiFilter
+	version           uint64
+	contentGen        uint64
+	viewportOffset    int
+	rowCount          int
+	firstRowID        string
+	lastRowID         string
+	snapCount         int
+	snapNewer         int
+	detailPtr         *Transaction
+	overviewPtr       *tuiOverview
+	summaryPtr        *tuiSummary
+	timelinePtr       *sessionTimeline
+	statsState        string
+	statsTransactions uint64
+	statsAlerts       uint64
+	statsPackets      uint64
+	statsDropped      uint64
+	statusWarning     string
+	errorText         string
+	flash             string
+	armed             string
+	analysisOpen      bool
+	analysisChoice    int
+	analysisFiles     int
+	analysisJobState  string
+	analysisCancel    bool
+	decoderPtr        *tuiDecoder
+	decoderPicking    bool
+	decoderPick       int
+	decoderSteps      int
+	decoderSource     int
+	decoderHex        bool
+	decoderErr        string
+}
+
+// tuiViewCache memoizes hit zones, parsed parameter groups, and aggregated
+// timeline columns across renders and mouse events within the UI loop.
+type tuiViewCache struct {
+	zonesValid bool
+	zonesKey   tuiZoneKey
+	zones      []tuiHitZone
+	zoneBuilds int
+
+	paramsValid  bool
+	paramsKey    tuiParamsKey
+	params       []tuiParamGroup
+	paramsBuilds int
+
+	timelineValid  bool
+	timelineKey    tuiTimelineColsKey
+	timelineCols   []tuiTimelineColumn
+	timelineBuilds int
+}
+
+func (m *tuiModel) zoneCacheKey() (tuiZoneKey, bool) {
+	if m.form != nil || m.export != nil || m.searchInput != nil || (m.decoder != nil && m.decoder.editor != nil) {
+		return tuiZoneKey{}, false
+	}
+	key := tuiZoneKey{
+		width:             m.width,
+		height:            m.height,
+		tab:               m.tab,
+		alertView:         m.alertView,
+		page:              m.page,
+		selected:          m.selected,
+		listTop:           m.listTop,
+		details:           m.details,
+		detailTab:         m.detailTab,
+		detailID:          m.detailID,
+		msgLayout:         m.msgLayout,
+		listShare:         m.listShare,
+		listRatio:         m.listRatio,
+		colWidths:         m.colWidths,
+		splitDrag:         m.splitDrag,
+		help:              m.help,
+		helpTop:           m.helpTop,
+		stale:             m.stale,
+		raw:               m.raw,
+		metaOpen:          m.metaOpen,
+		noMouse:           m.noMouse,
+		paused:            m.paused,
+		useUTC:            tuiUseUTC.Load(),
+		timelineFocus:     m.timelineFocus,
+		timelineAnchor:    m.timelineAnchor,
+		block:             m.block,
+		blockSelected:     m.blockSelected,
+		aggSelected:       m.aggSelected,
+		paramSelected:     m.paramSelected,
+		filter:            m.filter,
+		version:           m.version,
+		contentGen:        m.contentGen,
+		viewportOffset:    m.viewport.YOffset(),
+		rowCount:          len(m.snapshot.Rows),
+		snapCount:         m.snapshot.Count,
+		snapNewer:         m.snapshot.Newer,
+		detailPtr:         m.snapshot.Detail,
+		overviewPtr:       m.overview,
+		summaryPtr:        m.summary,
+		timelinePtr:       m.timeline,
+		statsState:        m.snapshot.Stats.State,
+		statsTransactions: m.snapshot.Stats.Transactions,
+		statsAlerts:       m.snapshot.Stats.Alerts,
+		statsPackets:      m.snapshot.Stats.Packets,
+		statsDropped:      m.snapshot.Stats.Dropped,
+		statusWarning:     m.snapshot.StatusWarning,
+		errorText:         m.errorText,
+		flash:             m.flash,
+		armed:             m.armed,
+	}
+	if n := len(m.snapshot.Rows); n > 0 {
+		key.firstRowID = m.snapshot.Rows[0].ID
+		key.lastRowID = m.snapshot.Rows[n-1].ID
+	}
+	if a := m.analysis; a != nil {
+		key.analysisOpen = a.open
+		key.analysisChoice = a.choice
+		key.analysisFiles = len(a.files)
+		key.analysisCancel = a.cancelling
+		if a.job != nil {
+			key.analysisJobState = a.job.state
+		}
+	}
+	if d := m.decoder; d != nil {
+		key.decoderPtr = d
+		key.decoderPicking = d.picking
+		key.decoderPick = d.pick
+		key.decoderSteps = len(d.steps)
+		key.decoderSource = d.source
+		key.decoderHex = d.hex
+		key.decoderErr = d.err
+	}
+	return key, true
+}
+
+type tuiTimelineDragCol struct {
+	index  int
+	x0, x1 int
+}
+
 // tuiTimelineDrag follows a press on the timeline until the button is released.
 type tuiTimelineDrag struct {
 	start  int
@@ -194,39 +376,76 @@ type tuiTimelineDrag struct {
 	inside bool // the press landed inside a selected span, which it keeps unless dragged
 	moved  bool
 	armed  bool // on the overview, the selection was made by an earlier click
+	cols   []tuiTimelineDragCol
 }
 
 // tuiScrollDrag follows a press on the list scrollbar; grab is where the
 // thumb was taken, counted from its top cell.
-type tuiScrollDrag struct{ grab int }
+type tuiScrollDrag struct {
+	grab   int
+	top    int
+	hasTop bool
+}
 
 // tuiDoubleClick is the longest gap between the clicks of a double click.
 const tuiDoubleClick = 400 * time.Millisecond
 
-func (m tuiModel) zones() []tuiHitZone {
+func (m *tuiModel) zones() []tuiHitZone {
+	cache := m.ensureCache()
+	key, cacheable := m.zoneCacheKey()
+	if cacheable && cache.zonesValid && cache.zonesKey == key {
+		return cache.zones
+	}
 	_, zones := tuiHitScan(m.render())
+	cache.zoneBuilds++
+	if cacheable {
+		cache.zones = zones
+		cache.zonesKey = key
+		cache.zonesValid = true
+	} else {
+		cache.zonesValid = false
+	}
 	return zones
 }
-func (m tuiModel) hitAt(x, y int) string { return tuiHitFind(m.zones(), x, y) }
+func (m *tuiModel) hitAt(x, y int) string { return tuiHitFind(m.zones(), x, y) }
 
-// timelineColumnAt maps an x position to a timeline column, clamping to the ends.
-func (m tuiModel) timelineColumnAt(x int) int {
-	first, last := -1, -1
-	firstX, lastX := 0, 0
-	for _, z := range m.zones() {
+func extractTimelineDragCols(zones []tuiHitZone) []tuiTimelineDragCol {
+	cols := []tuiTimelineDragCol{}
+	seen := map[int]bool{}
+	for _, z := range zones {
 		id, ok := strings.CutPrefix(z.id, "tl:")
 		if !ok {
 			continue
 		}
-		i, _ := strconv.Atoi(id)
-		if x >= z.x0 && x < z.x1 {
-			return i
+		i, err := strconv.Atoi(id)
+		if err != nil || seen[i] {
+			continue
 		}
-		if first < 0 || z.x0 < firstX {
-			first, firstX = i, z.x0
+		seen[i] = true
+		cols = append(cols, tuiTimelineDragCol{index: i, x0: z.x0, x1: z.x1})
+	}
+	return cols
+}
+
+// timelineColumnAt maps an x position to a timeline column, clamping to the ends.
+func (m *tuiModel) timelineColumnAt(x int) int {
+	var cols []tuiTimelineDragCol
+	if m.drag != nil && len(m.drag.cols) > 0 {
+		cols = m.drag.cols
+	} else {
+		cols = extractTimelineDragCols(m.zones())
+	}
+	first, last := -1, -1
+	firstX, lastX := 0, 0
+	for _, c := range cols {
+		if x >= c.x0 && x < c.x1 {
+			return c.index
 		}
-		if last < 0 || z.x1 > lastX {
-			last, lastX = i, z.x1
+		if first < 0 || c.x0 < firstX {
+			first, firstX = c.index, c.x0
+		}
+		if last < 0 || c.x1 > lastX {
+			last, lastX = c.index, c.x1
 		}
 	}
 	if first >= 0 && x < firstX {
@@ -241,7 +460,8 @@ func (m *tuiModel) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case tea.MouseClickMsg:
 		switch mouse.Button {
 		case tea.MouseLeft:
-			id := m.hitAt(mouse.X, mouse.Y)
+			zones := m.zones()
+			id := tuiHitFind(zones, mouse.X, mouse.Y)
 			now := time.Now()
 			double := id != "" && id == m.lastClick && now.Sub(m.lastClickAt) < tuiDoubleClick
 			m.lastClick, m.lastClickAt = id, now
@@ -250,7 +470,7 @@ func (m *tuiModel) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			}
 			m.flash = ""
 			m.pressX = mouse.X
-			return m, m.click(id, mouse.Y, double)
+			return m, m.click(id, mouse.Y, double, zones)
 		case tea.MouseRight, tea.MouseBackward:
 			// Right click goes back a level, like Esc.
 			return m.updateKey(tuiKeyMsg("esc"))
@@ -309,7 +529,7 @@ func (m *tuiModel) updateMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 }
 
 // click runs the action of a zone.
-func (m *tuiModel) click(id string, y int, double bool) tea.Cmd {
+func (m *tuiModel) click(id string, y int, double bool, zones []tuiHitZone) tea.Cmd {
 	kind, arg, _ := strings.Cut(id, ":")
 	if m.help && (kind != "key" || y != m.height-1) {
 		// The help's own keys scroll or close it; a click elsewhere closes it.
@@ -394,10 +614,10 @@ func (m *tuiModel) click(id string, y int, double bool) tea.Cmd {
 		m.startColumnDrag(n, m.pressX, double)
 		return nil
 	case "tl":
-		m.startDrag(n, armed == "timeline")
+		m.startDrag(n, armed == "timeline", zones)
 		return nil
 	case "sb":
-		m.pressScrollbar(n)
+		m.pressScrollbar(n, zones)
 		return nil
 	case "aview":
 		if m.alertView != n {
@@ -433,9 +653,7 @@ func (m *tuiModel) click(id string, y int, double bool) tea.Cmd {
 		return cmd
 	case "dstep":
 		if d := m.decoder; d != nil && n < len(d.steps) {
-			d.steps = d.steps[:n+1]
-			d.err = ""
-			d.hex = tuiLooksBinary(d.last())
+			d.truncateSteps(n + 1)
 			m.updateContent()
 		}
 	}
@@ -445,7 +663,10 @@ func (m *tuiModel) click(id string, y int, double bool) tea.Cmd {
 func (m tuiModel) overviewPage() bool { return m.tab == tabOverview && !m.details }
 
 // startDrag begins a timeline selection on the pressed column.
-func (m *tuiModel) startDrag(col int, armed bool) {
+func (m *tuiModel) startDrag(col int, armed bool, zones []tuiHitZone) {
+	if len(zones) == 0 {
+		zones = m.zones()
+	}
 	focused := m.timelineFocus
 	if m.overviewPage() {
 		focused = m.block == blockTimeline
@@ -453,7 +674,7 @@ func (m *tuiModel) startDrag(col int, armed bool) {
 	} else {
 		m.timelineFocus = true
 	}
-	d := &tuiTimelineDrag{start: col, armed: armed}
+	d := &tuiTimelineDrag{start: col, armed: armed, cols: extractTimelineDragCols(zones)}
 	m.drag = d
 	cursor := m.blockSelected[blockTimeline]
 	if focused && m.timelineAnchor > 0 {
@@ -539,7 +760,10 @@ func tuiThumbTop(n, visible, thumb, cell int) int {
 
 // pressScrollbar grabs the thumb, or pages the list to the pressed cell like
 // a click on a scrollbar track.
-func (m *tuiModel) pressScrollbar(cell int) {
+func (m *tuiModel) pressScrollbar(cell int, zones []tuiHitZone) {
+	if len(zones) == 0 {
+		zones = m.zones()
+	}
 	_, visible := m.listLayout(m.listBox())
 	n := len(m.snapshot.Rows)
 	start, thumb := tuiThumb(n, visible, m.listStart(visible))
@@ -548,18 +772,26 @@ func (m *tuiModel) pressScrollbar(cell int) {
 		grab = thumb / 2
 		m.scrollListTo(tuiThumbTop(n, visible, thumb, cell-grab))
 	}
-	m.scrollDrag = &tuiScrollDrag{grab: grab}
+	top, hasTop := 0, false
+	for _, z := range zones {
+		if z.id == "sb:0" {
+			top, hasTop = z.y, true
+		}
+	}
+	m.scrollDrag = &tuiScrollDrag{grab: grab, top: top, hasTop: hasTop}
 }
 
 // dragScrollbar follows the pointer while the thumb is held.
 func (m *tuiModel) dragScrollbar(y int) {
-	top := -1
-	for _, z := range m.zones() {
-		if z.id == "sb:0" {
-			top = z.y
+	top, hasTop := m.scrollDrag.top, m.scrollDrag.hasTop
+	if !hasTop {
+		for _, z := range m.zones() {
+			if z.id == "sb:0" {
+				top, hasTop = z.y, true
+			}
 		}
 	}
-	if top < 0 {
+	if !hasTop {
 		return
 	}
 	_, visible := m.listLayout(m.listBox())

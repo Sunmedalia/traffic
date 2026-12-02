@@ -130,15 +130,18 @@ async function loadRuleHits(force) {
   if (!sid) return renderRulePreview();
   if (!force && ruleUI.hits && ruleUI.hits.sid === sid && !ruleUI.hits.error) return renderRulePreview();
   const seq = ++ruleUI.hitsSeq;
+  const signal = beginRequest('ruleHits');
   ruleUI.hits = { sid, loading: true };
   renderRulePreview();
   try {
-    const data = await api(`sessions/${sid}/rule-hits`);
+    const data = await api(`sessions/${sid}/rule-hits`, null, { signal });
     if (seq !== ruleUI.hitsSeq) return;
     ruleUI.hits = { ...data, sid, byRule: new Map((data.hits || []).map((hit) => [hit.rule, hit])) };
   } catch (error) {
-    if (seq !== ruleUI.hitsSeq) return;
+    if (isAbortError(error) || seq !== ruleUI.hitsSeq) return;
     ruleUI.hits = { sid, error: error.message, hits: [] };
+  } finally {
+    finishRequest('ruleHits', signal);
   }
   renderRulePreview();
 }
@@ -240,17 +243,20 @@ function checkRules(delay = 500) {
       renderRulePreview(null, '文件为空');
       return ruleMessage('请输入 YAML 规则列表，可参考右侧字段说明。', 'error');
     }
+    const signal = beginRequest('ruleValidate');
     try {
-      const result = await mutate('rules/validate', 'POST', { content });
+      const result = await mutate('rules/validate', 'POST', { content }, { signal });
       if (seq !== ruleUI.checkSeq) return;
       renderRulePreview(result.rules || []);
       if (testUI.sample) runRuleTest();
       ruleMessage(`校验通过：${result.rule_count} 条自定义规则，加上内置共 ${result.total_rules} 条。` + (ruleUI.dirty ? ' 尚未保存。' : ''), 'success');
     } catch (error) {
-      if (seq !== ruleUI.checkSeq) return;
+      if (isAbortError(error) || seq !== ruleUI.checkSeq) return;
       renderRulePreview(null, '修复错误后会显示解析出的规则');
       ruleMessage(error.message, 'error');
       if (testUI.sample) runRuleTest();
+    } finally {
+      finishRequest('ruleValidate', signal);
     }
   }, delay);
 }
@@ -343,8 +349,9 @@ function loadTestPicks(delay = 0) {
     const sid = ruleUI.sid;
     if (!sid) return set(node, h('div', { class: 'blank' }, '先在右上角选择参照会话。'));
     const seq = ++testUI.picksSeq;
+    const signal = beginRequest('testPicks');
     try {
-      const data = await api(`sessions/${sid}/requests`, { keyword: $('test-search').value.trim(), alerts: $('test-alerts').checked ? 1 : '', page: 0 });
+      const data = await api(`sessions/${sid}/requests`, { keyword: $('test-search').value.trim(), alerts: $('test-alerts').checked ? 1 : '', page: 0 }, { signal });
       if (seq !== testUI.picksSeq) return;
       const rows = (data.rows || []).slice(0, 40);
       if (!rows.length) return set(node, h('div', { class: 'blank' }, data.count === 0 && !$('test-search').value ? '这个会话还没有可查询的请求，可能需要先分析。' : '没有匹配的请求'));
@@ -357,7 +364,9 @@ function loadTestPicks(delay = 0) {
         h('span', { class: 'when' }, formatTime(row.time, 'clock')))),
         data.count > rows.length ? h('div', { class: 'muted more' }, `显示前 ${rows.length} 条，共 ${number(data.count)} 条，可用搜索缩小范围`) : null);
     } catch (error) {
-      if (seq === testUI.picksSeq) set(node, h('div', { class: 'blank error' }, error.message));
+      if (!isAbortError(error) && seq === testUI.picksSeq) set(node, h('div', { class: 'blank error' }, error.message));
+    } finally {
+      finishRequest('testPicks', signal);
     }
   }, delay);
 }
@@ -366,6 +375,7 @@ async function runRuleTest() {
   const sample = testUI.sample;
   if (!sample) return;
   const seq = ++testUI.seq;
+  const signal = beginRequest('ruleTest');
   const content = ruleUI.selected === '' ? '' : $('rules-content').value;
   const body = sample.source === 'session'
     ? { content, session_id: sample.sid, request_id: sample.rid }
@@ -373,12 +383,14 @@ async function runRuleTest() {
   testUI.running = true;
   renderTestResult();
   try {
-    const result = await mutate('rules/test', 'POST', body);
+    const result = await mutate('rules/test', 'POST', body, { signal });
     if (seq !== testUI.seq) return;
     Object.assign(testUI, { result, error: '', running: false });
   } catch (error) {
-    if (seq !== testUI.seq) return;
+    if (isAbortError(error) || seq !== testUI.seq) return;
     Object.assign(testUI, { result: null, error: error.status === 422 ? '规则校验未通过，修复后会自动重新测试：' + error.message : error.message, running: false });
+  } finally {
+    finishRequest('ruleTest', signal);
   }
   renderTestResult();
 }

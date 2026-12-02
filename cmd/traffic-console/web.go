@@ -575,7 +575,7 @@ func (w *webServer) store(ctx context.Context, id string) (*Store, func(), error
 	entry, ok := w.sessions[id]
 	w.mu.Unlock()
 	if !ok {
-		w.discover(ctx, true)
+		w.discover(ctx, false)
 		w.mu.Lock()
 		entry, ok = w.sessions[id]
 		w.mu.Unlock()
@@ -875,18 +875,38 @@ func (w *webServer) handleRequestMeta(rw http.ResponseWriter, r *http.Request) {
 	webJSON(rw, http.StatusOK, map[string]any{"status": status, "incomplete": incomplete, "truncated": truncated, "alert_count": alertCount})
 }
 
+const webDetailPreviewBytes = 256 << 10
+
+func previewSafeText(raw []byte, limit int) (string, bool, int) {
+	total := len(raw)
+	if limit <= 0 || len(raw) <= limit {
+		return session.SafeText(raw), false, total
+	}
+	return session.SafeText(trimUTF8Prefix(raw, limit)), true, total
+}
+
 func (w *webServer) handleDetail(rw http.ResponseWriter, r *http.Request) {
 	_, release, t, _, ok := w.transaction(rw, r)
 	if !ok {
 		return
 	}
 	defer release()
-	decoded, view := session.DecodedBody(t.Request, 1<<20)
-	responseDecoded, responseView := session.DecodedBody(t.Response, 1<<20)
+	decoded, view := session.DecodedBody(t.Request, webDetailPreviewBytes)
+	responseDecoded, responseView := session.DecodedBody(t.Response, webDetailPreviewBytes)
+	reqText, reqTrunc, reqTotal := previewSafeText(t.Request, webDetailPreviewBytes)
+	respText, respTrunc, respTotal := previewSafeText(t.Response, webDetailPreviewBytes)
 	result := map[string]any{
-		"request_text": session.SafeText(t.Request), "response_text": session.SafeText(t.Response),
-		"decoded_body": strings.ToValidUTF8(decoded, "�"), "decoded_view": view,
-		"response_decoded_body": strings.ToValidUTF8(responseDecoded, "�"), "response_decoded_view": responseView,
+		"request_text": reqText, "response_text": respText,
+		"decoded_body": strings.ToValidUTF8(decoded, "\uFFFD"), "decoded_view": view,
+		"response_decoded_body": strings.ToValidUTF8(responseDecoded, "\uFFFD"), "response_decoded_view": responseView,
+	}
+	if reqTrunc {
+		result["request_preview_truncated"] = true
+		result["request_bytes"] = reqTotal
+	}
+	if respTrunc {
+		result["response_preview_truncated"] = true
+		result["response_bytes"] = respTotal
 	}
 	// The texts above replace the base64 byte fields.
 	t.Request, t.Response = nil, nil
