@@ -32,7 +32,7 @@ type Rule struct {
 }
 
 var builtinRules = []Rule{
-	{ID: "SQLI-001", Version: 1, Severity: "high", Field: "request", Pattern: `(?i)(union\s+(all\s+)?select\b|\bor\s+['"]?\d+['"]?\s*=\s*['"]?\d+|\b(sleep|benchmark)\s*\()`},
+	{ID: "SQLI-001", Version: 2, Severity: "high", Field: "request", Pattern: `(?i)(union(?:\s+|/\*[^*]*\*/)(all(?:\s+|/\*[^*]*\*/))?select\b|\bor(?:\s+|/\*[^*]*\*/)['"]?\d+['"]?\s*=\s*['"]?\d+|\b(sleep|benchmark)(?:\s|/\*[^*]*\*/)*\()`},
 	// A command after a separator must be followed by a space, the end or a
 	// shell metacharacter, so parameters named like commands (&id=5, &cat=3)
 	// are not taken for command injection.
@@ -45,7 +45,7 @@ var builtinRules = []Rule{
 	{ID: "SSTI-001", Version: 1, Severity: "high", Field: "request", Pattern: `(?i)(\{\{[^}]{0,200}(__class__|__globals__|config\b|[0-9]+\s*\*\s*[0-9]+)|\$\{[^}]{0,200}(Runtime|ProcessBuilder|[0-9]+\s*\*\s*[0-9]+)|<%=?[^%]{0,200}(Runtime|system|exec)\b)`},
 	{ID: "JNDI-001", Version: 1, Severity: "high", Field: "request", Pattern: `(?i)\$\{\s*jndi\s*:\s*(ldap|ldaps|rmi|dns|iiop|http)\s*:`},
 	{ID: "DESERIAL-001", Version: 1, Severity: "high", Field: "request.body", Pattern: `(?i)(rO0AB|<java\b[^>]*\bclass=["']java\.beans\.XMLDecoder|O:[0-9]+:"[^"\r\n]+":[0-9]+:\{)`},
-	{ID: "WEBSHELL-UPLOAD-001", Version: 1, Severity: "high", Field: "request.body", Pattern: `(?i)(filename\s*=\s*"?[^"\r\n;]*\.(php[0-9]?|phtml|jsp[x]?|asp[x]?)([";\s]|$)|<\?php[^\r\n]{0,300}\b(eval|assert|system|passthru|shell_exec)\s*\()`},
+	{ID: "WEBSHELL-UPLOAD-001", Version: 2, Severity: "high", Field: "request.body", Pattern: `(?i)(filename\s*=\s*"?[^"\r\n;]*\.(php[0-9]?|phtml|pht|phar|jsp[x]?|asp[x]?)([";\s]|$)|<\?php[\s\S]{0,500}\b(eval|assert|system|passthru|shell_exec)\s*\()`},
 	{ID: "WEBSHELL-ACCESS-001", Version: 1, Severity: "medium", Field: "url", Pattern: `(?i)/(shell|webshell|cmd|c99|r57|antsword|behinder)\.(php[0-9]?|phtml|jsp[x]?|asp[x]?)([?/#]|$)`},
 	{ID: "RESPONSE-PASSWD-001", Version: 1, Severity: "high", Field: "response.body", Pattern: `\broot:[^:\r\n]*:0:0:`},
 	{ID: "RESPONSE-CMD-001", Version: 1, Severity: "high", Field: "response.body", Pattern: `\buid=[0-9]+\([^)]*\)\s+gid=[0-9]+\(`},
@@ -296,6 +296,25 @@ func gunzipBody(src io.Reader, limit int) (string, string) {
 	return string(decoded), view
 }
 
+func decodeMessageBody(src io.Reader, headers http.Header, limit int) (string, string) {
+	values := headers.Values("Content-Encoding")
+	if len(values) == 0 {
+		return "", ""
+	}
+	// Fast pooled path for single-value gzip/x-gzip.
+	if len(values) == 1 {
+		enc := strings.TrimSpace(values[0])
+		if strings.EqualFold(enc, "gzip") || strings.EqualFold(enc, "x-gzip") {
+			return gunzipBody(src, limit)
+		}
+	}
+	decoded, view, ok := session.DecodeContentEncoding(src, headers, limit)
+	if !ok {
+		return "", ""
+	}
+	return string(decoded), view
+}
+
 func detectionMessage(raw []byte, response bool, limit int) detectionHTTP {
 	return detectionMessageWith(raw, response, limit, allMessageNeeds, nil)
 }
@@ -324,22 +343,24 @@ func detectionMessageWith(raw []byte, response bool, limit int, needs messageNee
 	if !needs.fields && !needs.body && !needs.decoded {
 		return message
 	}
-	var reader *bufio.Reader
-	if br != nil {
-		br.Reset(bytes.NewReader(raw))
-		reader = br
-	} else {
-		reader = bufio.NewReaderSize(bytes.NewReader(raw), 4096)
-	}
 	var parsedHeader http.Header
 	var body io.ReadCloser
 	if response {
+		var reader *bufio.Reader
+		if br != nil {
+			br.Reset(bytes.NewReader(raw))
+			reader = br
+		} else {
+			reader = bufio.NewReaderSize(bytes.NewReader(raw), 4096)
+		}
 		parsed, err := http.ReadResponse(reader, nil)
 		if err == nil {
 			parsedHeader, body = parsed.Header, parsed.Body
 		}
 	} else {
-		parsed, _, err := session.ReadRequest(reader)
+		// Use ParseRequest rather than a 4 KiB ReadRequest so malformed requests
+		// with >4 KiB headers cannot bypass lenient header extraction or gzip decoding.
+		parsed, _, err := session.ParseRequest(raw)
 		if err == nil {
 			parsedHeader, body = parsed.Header, parsed.Body
 			if parsed.Host != "" {
@@ -351,20 +372,20 @@ func detectionMessageWith(raw []byte, response bool, limit int, needs messageNee
 		message.fields = parsedHeader
 	}
 	sameParser := response == bytes.HasPrefix(raw, []byte("HTTP/"))
-	isGzip := body != nil && strings.EqualFold(parsedHeader.Get("Content-Encoding"), "gzip")
+	hasEncoding := body != nil && len(parsedHeader.Values("Content-Encoding")) > 0
 	if body != nil {
 		if needs.body {
 			data, _ := io.ReadAll(io.LimitReader(body, int64(limit)))
 			message.body = string(data)
-			if needs.decoded && sameParser && isGzip {
+			if needs.decoded && sameParser && hasEncoding {
 				var src io.Reader = bytes.NewReader(data)
 				if len(data) == limit {
 					src = io.MultiReader(src, body)
 				}
-				message.decoded, message.decodedView = gunzipBody(src, limit)
+				message.decoded, message.decodedView = decodeMessageBody(src, parsedHeader, limit)
 			}
-		} else if needs.decoded && sameParser && isGzip {
-			message.decoded, message.decodedView = gunzipBody(body, limit)
+		} else if needs.decoded && sameParser && hasEncoding {
+			message.decoded, message.decodedView = decodeMessageBody(body, parsedHeader, limit)
 		}
 		body.Close()
 	} else if needs.body && found {

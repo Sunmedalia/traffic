@@ -29,7 +29,17 @@ func preparePortableProbeRuntime() error {
 	if runtime.GOOS != "windows" || (iisProbe == "" && opensslProbe == "") || !isPortableProbeRuntime(iisRuntime) {
 		return nil
 	}
+	if err := verifySafeOutputTarget(iisRuntime, false); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(iisRuntime, 0700); err != nil {
+		return err
+	}
+	if err := verifySafeOutputTarget(iisRuntime, true); err != nil {
+		return err
+	}
+	// Strip inherited user-writable ACLs before granting read-only access to IIS_IUSRS.
+	if err := session.RestrictDirectory(iisRuntime); err != nil {
 		return err
 	}
 	return grantProbeRuntimeAccess(iisRuntime)

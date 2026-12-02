@@ -21,6 +21,7 @@ type Frames struct {
 	clock           uint64
 	evicted         []evictedFrame
 	http2           map[string]bool
+	http2Dir        map[string]int8
 	drains          map[string]int64
 	lengths         map[string]frameLength
 	byteLimit       int
@@ -61,6 +62,7 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 		f.evicted = append(f.evicted, evictedFrame{key: key, data: f.buffers[key], meta: f.contexts[key]})
 		f.remove(key)
 		delete(f.http2, key)
+		delete(f.http2Dir, key)
 		return nil, true
 	}
 	for !known && len(f.touched) > countLimit {
@@ -74,6 +76,7 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 		f.evicted = append(f.evicted, evictedFrame{key: oldest, data: f.buffers[oldest], meta: f.contexts[oldest]})
 		f.remove(oldest)
 		delete(f.http2, oldest)
+		delete(f.http2Dir, oldest)
 	}
 	if f.http2[key] {
 		return [][]byte{payload}, false
@@ -120,11 +123,21 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 		return nil, false
 	}
 	if bytes.HasPrefix(b, []byte(h2Preface)) || (len(b) >= 9 && b[0] == 0 && b[3] <= 9) {
+		isPreface := bytes.HasPrefix(b, []byte(h2Preface))
 		f.remove(key)
 		// Only the sniffing buffer is finished. Keep the direction in
 		// the capacity index for as long as its protocol marker survives.
 		f.touched[key] = f.clock
 		f.http2[key] = true
+		if isPreface {
+			if f.http2Dir == nil {
+				f.http2Dir = map[string]int8{}
+			}
+			f.http2Dir[key] = 1
+			if peer := oppositeTLSFrameKey(key); peer != "" {
+				f.http2Dir[peer] = -1
+			}
+		}
 		return [][]byte{b}, false
 	}
 	headerEnd := bytes.Index(b, []byte("\r\n\r\n"))
@@ -140,8 +153,8 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 		headerEnd := bytes.Index(b, []byte("\r\n\r\n"))
 		contentLength := int64(-1)
 		if headerEnd >= 0 {
-			br := bufio.NewReader(bytes.NewReader(b[:headerEnd+4]))
 			if bytes.HasPrefix(b, []byte("HTTP/")) {
+				br := bufio.NewReader(bytes.NewReader(b[:headerEnd+4]))
 				if response, err := http.ReadResponse(br, nil); err == nil {
 					contentLength = response.ContentLength
 					if len(head) > 0 && head[0] {
@@ -149,7 +162,7 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 					}
 				}
 			} else {
-				if request, _, err := session.ReadRequest(br); err == nil {
+				if request, _, err := session.ParseRequest(b[:headerEnd+4]); err == nil {
 					contentLength = request.ContentLength
 				}
 			}
@@ -280,6 +293,17 @@ type evictedFrame struct {
 	key  string
 	data []byte
 	meta frameContext
+}
+
+func oppositeTLSFrameKey(key string) string {
+	switch {
+	case strings.HasSuffix(key, "read"):
+		return strings.TrimSuffix(key, "read") + "write"
+	case strings.HasSuffix(key, "write"):
+		return strings.TrimSuffix(key, "write") + "read"
+	default:
+		return ""
+	}
 }
 
 func (f *Frames) remove(key string) {

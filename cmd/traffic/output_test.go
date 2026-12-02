@@ -69,6 +69,16 @@ func TestAutomaticOutputDirectories(t *testing.T) {
 			t.Fatalf("unsafe name accepted %q", name)
 		}
 	}
+	if runtime.GOOS != "windows" {
+		targetDir := t.TempDir()
+		symlinkOut := filepath.Join(root, "symlink-out")
+		if err := os.Symlink(targetDir, symlinkOut); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := prepareOutputDir(symlinkOut, root, "incident", "test-host", now); err == nil {
+			t.Fatal("symlink output path was accepted")
+		}
+	}
 }
 
 func writeImportFixture(t *testing.T, path string, broken bool) {

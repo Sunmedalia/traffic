@@ -28,7 +28,9 @@ import (
 // idle keep-alive connections would have filled every parser.
 // Engine 7 stores reconstructed bodies as raw BLOBs beside metadata JSON and
 // lets a re-analysis reuse an earlier generation's reconstruction.
-const analysisEngineVersion = 7
+// Engine 8 fixes >4 KiB lenient request parsing in detection, broadens
+// Content-Encoding decoding (x-gzip/deflate), and hardens SQLI/WEBSHELL rules.
+const analysisEngineVersion = 8
 
 type analysisReport struct {
 	IntegrityWarnings []string      `json:"integrity_warnings,omitempty"`
@@ -448,7 +450,7 @@ func analyzeInSession(ctx context.Context, dir, webhookURL string, rs []Rule, wi
 	// Explicitly requested delivery happens only after successful publication.
 	if webhookURL != "" {
 		delivery := &deliveryReport{}
-		webhook := newAlertWebhook(delivery, webhookURL, os.Getenv("TRAFFIC_WEBHOOK_TOKEN"))
+		webhook := newAlertWebhookContext(ctx, delivery, webhookURL, os.Getenv("TRAFFIC_WEBHOOK_TOKEN"))
 		defer webhook.close()
 		view, err := openStore(dir)
 		if err != nil {
@@ -487,13 +489,18 @@ func analyzeInSession(ctx context.Context, dir, webhookURL string, rs []Rule, wi
 					"time":          stamp,
 					"alert":         alert,
 				})
-				webhook.enqueue(payload)
+				if sendErr := webhook.send(ctx, payload); sendErr != nil {
+					break
+				}
+			}
+			if ctx.Err() != nil {
+				break
 			}
 		}
 		if err = rows.Err(); err != nil {
 			return report, err
 		}
-		webhook.close()
+		_ = webhook.drain(ctx)
 		report.Delivery = &delivery.stats
 	}
 	return report, nil

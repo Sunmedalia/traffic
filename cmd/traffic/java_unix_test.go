@@ -3,12 +3,16 @@
 package main
 
 import (
+	"bufio"
+	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestJavaJarLaunch(t *testing.T) {
@@ -144,4 +148,74 @@ func TestJavaAttachCommandSelectsAttachAPI(t *testing.T) {
 	if err != nil || helper != pathJava || !reflect.DeepEqual(args, wantArgs) {
 		t.Fatalf("PATH helper %s %v %v", helper, args, err)
 	}
+}
+
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+func (l *pipeListener) Close() error {
+	select {
+	case <-l.closed:
+	default:
+		close(l.closed)
+	}
+	return nil
+}
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345} }
+
+func TestStageJavaRuntimeReadOnlyFilesAndAcceptRetry(t *testing.T) {
+	jar := filepath.Join(t.TempDir(), "agent.jar")
+	if err := os.WriteFile(jar, []byte("jar-bytes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dir, staged, cfg, err := stageJavaRuntime(jar, os.Geteuid(), 12345, "secret-token", []string{"443", "8443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	for _, p := range []string{staged, cfg} {
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0400 {
+			t.Fatalf("%s mode %o want 0400", p, info.Mode().Perm())
+		}
+	}
+	data, err := os.ReadFile(cfg)
+	if err != nil || !strings.Contains(string(data), "token=secret-token") || !strings.Contains(string(data), "ports=443,8443") {
+		t.Fatalf("unexpected staged config: %q %v", data, err)
+	}
+
+	listener := &pipeListener{conns: make(chan net.Conn, 2), closed: make(chan struct{})}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	rogueServer, rogueClient := net.Pipe()
+	validServer, validClient := net.Pipe()
+	listener.conns <- rogueServer
+	listener.conns <- validServer
+	go func() {
+		_, _ = rogueClient.Write([]byte("wrong-token|traffic-java-v2\n"))
+		rogueClient.Close()
+		_, _ = validClient.Write([]byte("secret-token|traffic-java-v2\n"))
+		_, _ = bufio.NewReader(validClient).ReadByte()
+		validClient.Close()
+	}()
+	conn, _, err := acceptJavaProbe(ctx, listener, "secret-token", make(chan error, 1))
+	if err != nil {
+		t.Fatalf("acceptJavaProbe failed after rogue probe: %v", err)
+	}
+	_, _ = conn.Write([]byte{1})
+	conn.Close()
 }

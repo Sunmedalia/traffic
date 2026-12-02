@@ -182,7 +182,7 @@ func sortStrings(values []string) []string {
 func TestAnalysisStoresBodiesAsRawBlobs(t *testing.T) {
 	dir, request, response := blobTestSession(t)
 	report := analyzeBlob(t, dir, blobRules(t, "BLOB_MARKER"), blobLimits)
-	if report.EngineVersion != 7 || report.ReconstructionVersion != replay.Version || report.ReconstructionReused || report.ReconstructedAt.IsZero() || report.Transactions != 3 || report.Alerts != 3 {
+	if report.EngineVersion != analysisEngineVersion || report.ReconstructionVersion != replay.Version || report.ReconstructionReused || report.ReconstructedAt.IsZero() || report.Transactions != 3 || report.Alerts != 3 {
 		t.Fatalf("report %+v", report)
 	}
 	db := openGeneration(t, dir)

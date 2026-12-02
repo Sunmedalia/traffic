@@ -33,7 +33,13 @@ func prepareOutputDir(output, root, name, host string, started time.Time) (strin
 		if err != nil {
 			return "", err
 		}
+		if err := verifySafeOutputTarget(absolute, false); err != nil {
+			return "", err
+		}
 		if err = os.MkdirAll(absolute, 0700); err != nil {
+			return "", err
+		}
+		if err := verifySafeOutputTarget(absolute, true); err != nil {
 			return "", err
 		}
 		if err := session.RestrictDirectory(absolute); err != nil {
@@ -58,7 +64,13 @@ func prepareOutputDir(output, root, name, host string, started time.Time) (strin
 	if err != nil {
 		return "", err
 	}
+	if err := verifySafeOutputTarget(parent, false); err != nil {
+		return "", err
+	}
 	if err = os.MkdirAll(parent, 0700); err != nil {
+		return "", err
+	}
+	if err := verifySafeOutputTarget(parent, true); err != nil {
 		return "", err
 	}
 	base := started.Format("15-04-05") + "-" + name
@@ -72,6 +84,9 @@ func prepareOutputDir(output, root, name, host string, started time.Time) (strin
 			continue
 		}
 		if err != nil {
+			return "", err
+		}
+		if err := verifySafeOutputTarget(dir, true); err != nil {
 			return "", err
 		}
 		if err := session.RestrictDirectory(dir); err != nil {

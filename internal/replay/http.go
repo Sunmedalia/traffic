@@ -126,7 +126,21 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				delete(p.requestMethods, key)
 			}
 			p.mu.Unlock()
-			body, e := io.ReadAll(io.LimitReader(resp.Body, int64(p.s.responseLimit())+1))
+			bodyLen, e := io.Copy(io.Discard, io.LimitReader(resp.Body, int64(p.s.responseLimit())+1))
+			serialComplete := false
+			if state, ok := r.(interface{ FramingComplete() bool }); ok && state.FramingComplete() {
+				serialComplete = true
+			}
+			truncated := bodyLen > int64(p.s.responseLimit())
+			// For keep-alive fixed-length responses exceeding responseLimit,
+			// explicitly drain unread body bytes so the next response starts cleanly.
+			// Close-delimited / Connection: close / 101 / truncated serial frames
+			// cannot safely continue reading another message from this stream.
+			if !resp.Close && !serialComplete && truncated && resp.ContentLength >= 0 {
+				if _, drainErr := io.Copy(io.Discard, resp.Body); drainErr != nil && e == nil {
+					e = drainErr
+				}
+			}
 			if closeErr := resp.Body.Close(); e == nil {
 				e = closeErr
 			}
@@ -134,10 +148,10 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 			if packetStream != nil {
 				observed = packetStream.latest
 			}
-			if state, ok := r.(interface{ FramingComplete() bool }); ok && state.FramingComplete() && len(body) > p.s.responseLimit() {
+			if serialComplete && truncated {
 				e = nil
 			}
-			truncated := len(body) > p.s.responseLimit()
+			stopAfter := resp.Close || resp.StatusCode == 101 || (truncated && (serialComplete || (resp.ContentLength < 0 && len(resp.TransferEncoding) == 0))) || e != nil
 			raw := savedMessage(recorder, br, headerLength, p.s.responseLimit(), len(resp.TransferEncoding) > 0, &truncated)
 			p.mu.Lock()
 			if p.http1PairingLossLocked(key) != "" {
@@ -178,6 +192,9 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				if err := p.s.save(t); err != nil {
 					p.s.fail(err)
 				}
+				if stopAfter {
+					return
+				}
 				continue
 			}
 			rs := p.responses[key]
@@ -192,6 +209,9 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				p.s.mu.Unlock()
 			}
 			p.mu.Unlock()
+			if stopAfter {
+				return
+			}
 		} else {
 			captured := time.Now().UTC()
 			if timed, ok := r.(interface{ CaptureTime() time.Time }); ok {
@@ -227,14 +247,14 @@ func (p *HTTPProcessor) process(r io.Reader, key, client, source string, pid int
 				}
 			}
 			p.mu.Unlock()
-			body, e := io.ReadAll(io.LimitReader(req.Body, int64(p.s.requestLimit())+1))
+			bodyLen, e := io.Copy(io.Discard, io.LimitReader(req.Body, int64(p.s.requestLimit())+1))
 			if closeErr := req.Body.Close(); e == nil {
 				e = closeErr
 			}
-			if state, ok := r.(interface{ FramingComplete() bool }); ok && state.FramingComplete() && len(body) > p.s.requestLimit() {
+			if state, ok := r.(interface{ FramingComplete() bool }); ok && state.FramingComplete() && bodyLen > int64(p.s.requestLimit()) {
 				e = nil
 			}
-			truncated := len(body) > p.s.requestLimit()
+			truncated := bodyLen > int64(p.s.requestLimit())
 			raw := savedMessage(recorder, br, headerLength, p.s.requestLimit(), req.ContentLength < 0, &truncated)
 			if state, ok := r.(interface{ Incomplete() bool }); ok {
 				incomplete = incomplete || state.Incomplete()

@@ -307,7 +307,8 @@ func (w *webServer) handleRuleFile(rw http.ResponseWriter, r *http.Request) {
 		webError(rw, 400, errors.New("文件名需以字母或数字开头，只能包含字母、数字、点、下划线或短横线，并以 .yaml / .yml 结尾"))
 		return
 	}
-	if r.Method == http.MethodGet {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
 		l.mu.Lock()
 		result, err := l.read(name)
 		l.mu.Unlock()
@@ -321,16 +322,15 @@ func (w *webServer) handleRuleFile(rw http.ResponseWriter, r *http.Request) {
 		}
 		webJSON(rw, 200, result)
 		return
-	}
-	var input struct {
-		Content  string `json:"content"`
-		Revision string `json:"revision"`
-	}
-	if err := decodeWebJSON(rw, r, &input); err != nil {
-		webError(rw, 400, err)
-		return
-	}
-	if r.Method == http.MethodPut {
+	case http.MethodPut:
+		var input struct {
+			Content  string `json:"content"`
+			Revision string `json:"revision"`
+		}
+		if err := decodeWebJSON(rw, r, &input); err != nil {
+			webError(rw, 400, err)
+			return
+		}
 		result, status, err := l.write(name, input.Content, input.Revision)
 		if err != nil {
 			webError(rw, status, err)
@@ -338,27 +338,39 @@ func (w *webServer) handleRuleFile(rw http.ResponseWriter, r *http.Request) {
 		}
 		webJSON(rw, status, result)
 		return
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	previousRev, err := l.readRevision(name)
-	if err != nil {
-		status := 400
-		if os.IsNotExist(err) {
-			status = 404
+	case http.MethodDelete:
+		var input struct {
+			Revision string `json:"revision"`
 		}
-		webError(rw, status, err)
+		if err := decodeWebJSON(rw, r, &input); err != nil {
+			webError(rw, 400, err)
+			return
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		previousRev, err := l.readRevision(name)
+		if err != nil {
+			status := 400
+			if os.IsNotExist(err) {
+				status = 404
+			}
+			webError(rw, status, err)
+			return
+		}
+		if input.Revision == "" || input.Revision != previousRev {
+			webError(rw, 409, errors.New("文件已被修改，请重新打开后删除"))
+			return
+		}
+		if err = l.root.Remove(name); err != nil {
+			webError(rw, 500, err)
+			return
+		}
+		webJSON(rw, 200, map[string]bool{"deleted": true})
+		return
+	default:
+		webError(rw, http.StatusMethodNotAllowed, errors.New("不支持的请求方法"))
 		return
 	}
-	if input.Revision == "" || input.Revision != previousRev {
-		webError(rw, 409, errors.New("文件已被修改，请重新打开后删除"))
-		return
-	}
-	if err = l.root.Remove(name); err != nil {
-		webError(rw, 500, err)
-		return
-	}
-	webJSON(rw, 200, map[string]bool{"deleted": true})
 }
 
 func (w *webServer) handleRuleValidate(rw http.ResponseWriter, r *http.Request) {

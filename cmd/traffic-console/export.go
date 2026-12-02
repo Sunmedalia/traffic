@@ -91,7 +91,13 @@ func prepareEvidence(ctx context.Context, s *Store, t Transaction, b []byte) (*p
 		}
 	}
 
-	lock, err := os.Open(filepath.Join(p.store.dir, "capture.lock"))
+	root, err := os.OpenRoot(p.store.dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	lock, err := openRegularSessionFile(root, "capture.lock")
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +121,16 @@ func prepareEvidence(ctx context.Context, s *Store, t Transaction, b []byte) (*p
 		}
 	}
 
-	if status, err := os.ReadFile(filepath.Join(p.store.dir, "status.json")); err == nil {
+	if statusFile, err := openRegularSessionFile(root, "status.json"); err == nil {
+		const maxStatusBytes = 4 << 20
+		status, readErr := io.ReadAll(io.LimitReader(statusFile, maxStatusBytes+1))
+		statusFile.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if len(status) > maxStatusBytes {
+			return nil, fmt.Errorf("status.json exceeds %d bytes", maxStatusBytes)
+		}
 		p.statusData = status
 		p.hasStatus = true
 	} else if !os.IsNotExist(err) {
@@ -124,7 +139,8 @@ func prepareEvidence(ctx context.Context, s *Store, t Transaction, b []byte) (*p
 
 	// Parse and filter gaps.jsonl before streaming headers so corrupt or
 	// unreadable diagnostics fail with an HTTP error instead of a truncated ZIP.
-	if file, err := os.Open(filepath.Join(p.store.dir, "gaps.jsonl")); err == nil {
+	if file, err := openRegularSessionFile(root, "gaps.jsonl"); err == nil {
+		const maxExportGapsBytes = 32 << 20
 		var selected bytes.Buffer
 		lines := session.NewJSONLines(file, 1<<20)
 		for {
@@ -146,7 +162,12 @@ func prepareEvidence(ctx context.Context, s *Store, t Transaction, b []byte) (*p
 				return nil, err
 			}
 			if gap.Connection == "" || gap.Connection == p.t.Connection || gap.Connection == strings.TrimPrefix(p.t.Connection, "tls:") || (p.t.TargetID != "" && gap.Connection == p.t.TargetID) {
-				selected.Write(lines.Bytes())
+				rawLine := lines.Bytes()
+				if selected.Len()+len(rawLine)+1 > maxExportGapsBytes {
+					p.truncatedFiles = append(p.truncatedFiles, "gaps.jsonl")
+					break
+				}
+				selected.Write(rawLine)
 				selected.WriteByte('\n')
 			}
 		}
@@ -273,7 +294,7 @@ func (p *preparedEvidence) writeTo(ctx context.Context, dst io.Writer) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			at, ok := packetSegmentFirstTime(p.packetFiles[idx])
+			at, ok := packetSegmentFirstTime(p.store.dir, p.packetFiles[idx])
 			starts[ci] = segStart{at: at, ok: ok}
 		}
 		for ci, idx := range candidates {
@@ -316,8 +337,38 @@ func (p *preparedEvidence) writeTo(ctx context.Context, dst io.Writer) error {
 	return z.Close()
 }
 
-func packetSegmentFirstTime(path string) (time.Time, bool) {
-	file, err := os.Open(path)
+// openRegularSessionFile opens rel strictly inside root and rejects symlinks
+// and non-regular files so imported untrusted sessions cannot exfiltrate host files.
+func openRegularSessionFile(root *os.Root, rel string) (*os.File, error) {
+	info, err := root.Lstat(rel)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("session file %s must be a regular file", rel)
+	}
+	return root.Open(rel)
+}
+
+func openRegularPathInDir(dir, path string) (*os.File, string, error) {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	defer root.Close()
+	file, err := openRegularSessionFile(root, rel)
+	if err != nil {
+		return nil, "", err
+	}
+	return file, filepath.ToSlash(rel), nil
+}
+
+func packetSegmentFirstTime(dir, path string) (time.Time, bool) {
+	file, _, err := openRegularPathInDir(dir, path)
 	if err != nil {
 		return time.Time{}, false
 	}
@@ -384,15 +435,11 @@ func exportPacketSegment(ctx context.Context, z *evidenceZip, dir, path string, 
 	if err = ctx.Err(); err != nil {
 		return
 	}
-	entry, err = filepath.Rel(dir, path)
+	file, relEntry, err := openRegularPathInDir(dir, path)
 	if err != nil {
 		return
 	}
-	entry = filepath.ToSlash(entry)
-	file, err := os.Open(path)
-	if err != nil {
-		return
-	}
+	entry = relEntry
 	defer file.Close()
 	reader, err := packetio.NewReader(file)
 	if err != nil {

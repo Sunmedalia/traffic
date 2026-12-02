@@ -103,14 +103,59 @@ func populateTarget(root string, t *session.Target) {
 	populateTargetWithListeners(root, t, nil)
 }
 
+func mappedLinePath(line string) (path string, deleted bool) {
+	// /proc/<pid>/maps has 5 whitespace-separated metadata columns followed by
+	// an optional pathname that may contain spaces and a trailing " (deleted)".
+	s := strings.TrimRight(line, "\r\n")
+	i := 0
+	for field := 0; field < 5; field++ {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			return "", false
+		}
+		for i < len(s) && s[i] != ' ' && s[i] != '\t' {
+			i++
+		}
+	}
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	if i >= len(s) {
+		return "", false
+	}
+	path = s[i:]
+	if strings.HasSuffix(path, " (deleted)") {
+		deleted = true
+		path = strings.TrimSuffix(path, " (deleted)")
+	}
+	return path, deleted
+}
+
+func mappedOpenSSLLibrary(maps []byte) (path string, deleted bool) {
+	for _, line := range strings.Split(string(maps), "\n") {
+		p, del := mappedLinePath(line)
+		if p == "" || !strings.HasPrefix(filepath.Base(p), "libssl.so") {
+			continue
+		}
+		if !del {
+			return p, false
+		}
+		if path == "" {
+			path, deleted = p, true
+		}
+	}
+	return path, deleted
+}
+
 func populateTargetWithListeners(root string, t *session.Target, tables map[string]map[string]int) {
 	dir := filepath.Join(root, strconv.Itoa(t.PID))
 	b, _ := os.ReadFile(filepath.Join(dir, "maps"))
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) >= 6 && strings.HasPrefix(filepath.Base(f[5]), "libssl.so") {
-			t.Library = filepath.Join(dir, "root", f[5])
-			break
+	if mapped, deleted := mappedOpenSSLLibrary(b); mapped != "" {
+		t.Library = filepath.Join(dir, "root", mapped)
+		if deleted {
+			t.Library += " (deleted)"
 		}
 	}
 	t.Ports = listeningPortsSnapshot(root, dir, tables)
@@ -178,11 +223,31 @@ type probeGroup struct {
 	Service  string
 }
 
-func groupFor(t session.Target, kernelScoped bool) probeGroup {
-	library := t.Library
-	if actual, err := filepath.EvalSymlinks(library); err == nil {
-		library = actual
+func resolveTargetLibrary(procRoot string, pid int, library string) string {
+	if library == "" || strings.HasSuffix(library, " (deleted)") {
+		return library
 	}
+	if pid > 0 {
+		procPrefix := filepath.Join(procRoot, strconv.Itoa(pid), "root") + string(filepath.Separator)
+		if strings.HasPrefix(library, procPrefix) {
+			// On Linux /proc/<pid>/root is a magic symlink whose readlink returns "/".
+			// Only EvalSymlinks when the target shares our mount namespace; otherwise
+			// EvalSymlinks strips /proc/<pid>/root and resolves to the host's library!
+			selfNS, selfErr := os.Readlink(filepath.Join(procRoot, "self", "ns", "mnt"))
+			targetNS, targetErr := os.Readlink(filepath.Join(procRoot, strconv.Itoa(pid), "ns", "mnt"))
+			if selfErr != nil || targetErr != nil || selfNS != targetNS {
+				return library
+			}
+		}
+	}
+	if actual, err := filepath.EvalSymlinks(library); err == nil {
+		return actual
+	}
+	return library
+}
+
+func groupFor(t session.Target, kernelScoped bool) probeGroup {
+	library := resolveTargetLibrary("/proc", t.PID, t.Library)
 	g := probeGroup{UID: t.UID, Library: library}
 	// Never trace every root-owned process implicitly.
 	if t.UID == 0 {

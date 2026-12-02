@@ -35,20 +35,29 @@ type streamGeneration struct {
 	active     int
 	workers    atomic.Int32
 	retired    atomic.Bool
+	cleaned    atomic.Bool
 }
 
-func (g *streamGeneration) retire(p *HTTPProcessor) {
-	g.retired.Store(true)
-	if g.workers.Load() == 0 {
+func (g *streamGeneration) cleanup(p *HTTPProcessor) {
+	if g.retired.Load() && g.workers.Load() == 0 && g.cleaned.CompareAndSwap(false, true) {
+		// Flush/evict any leftover pending requests, method queues, orphan
+		// responses, or HTTP/2 state for this retired TCP generation so closed
+		// unanswered connections never exhaust global pairing limits.
+		p.invalidate(g.key, "connection_closed")
 		p.forgetHTTP1Pairing(g.key)
 	}
 }
 
+func (g *streamGeneration) retire(p *HTTPProcessor) {
+	g.retired.Store(true)
+	g.cleanup(p)
+}
+
 func (g *streamGeneration) workerDone(p *HTTPProcessor) {
-	// A closed input can still hold queued data. Keep the loss marker
+	// A closed input can still hold queued data. Keep pairing and loss state
 	// until the generation is unreachable and all parsers have drained.
-	if g.workers.Add(-1) == 0 && g.retired.Load() {
-		p.forgetHTTP1Pairing(g.key)
+	if g.workers.Add(-1) == 0 {
+		g.cleanup(p)
 	}
 }
 
@@ -218,18 +227,17 @@ func (f *streamFactory) New(n, t gopacket.Flow) tcpassembly.Stream {
 			directions: map[string]bool{},
 		}
 	}
-	if previous == nil && len(f.generations) >= max(4000, f.reclaimAt) {
-		// Reclaim closed, one-sided generations without disturbing open
-		// directions that can still receive their peer's first packet. The
-		// next sweep waits until the map doubles, so many open directions
-		// do not make every new connection scan all of them.
+	if previous == nil && len(f.generations) >= max(512, f.reclaimAt) {
+		// Reclaim closed, one-sided generations before they can exhaust
+		// http1ConnectionLimit (2000), without disturbing open directions
+		// that can still receive their peer's first packet.
 		for base, old := range f.generations {
 			if old.active == 0 {
 				delete(f.generations, base)
 				old.retire(f.p)
 			}
 		}
-		f.reclaimAt = 2 * len(f.generations)
+		f.reclaimAt = max(512, 2*len(f.generations))
 	}
 	f.generations[base] = g
 	if previous != nil && previous != g {

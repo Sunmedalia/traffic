@@ -22,6 +22,140 @@ import (
 	"github.com/Sunmedalia/traffic/internal/session"
 )
 
+// resolvePreloadSocketGroup picks a single group ID that grants socket access
+// to every allowlisted non-collector UID, rejecting incompatible multi-GID sets
+// instead of silently locking out all UIDs after allowedUIDs[0].
+func resolvePreloadSocketGroup(allowedUIDs []uint32) (int, bool, error) {
+	if len(allowedUIDs) == 0 {
+		return -1, false, nil
+	}
+	euid := uint32(os.Geteuid())
+	var targetUIDs []uint32
+	seen := map[uint32]bool{}
+	for _, uid := range allowedUIDs {
+		if seen[uid] {
+			continue
+		}
+		seen[uid] = true
+		if uid != euid {
+			targetUIDs = append(targetUIDs, uid)
+		}
+	}
+	// If only the collector's own UID was listed, still resolve its primary GID
+	// for consistent 0660 group ownership.
+	if len(targetUIDs) == 0 {
+		targetUIDs = []uint32{allowedUIDs[0]}
+	}
+	var common map[string]bool
+	var primaryGID string
+	for i, uid := range targetUIDs {
+		account, err := user.LookupId(strconv.FormatUint(uint64(uid), 10))
+		if err != nil {
+			return -1, false, fmt.Errorf("preload sender UID %d: %w", uid, err)
+		}
+		groups := map[string]bool{account.Gid: true}
+		if supp, err := account.GroupIds(); err == nil {
+			for _, g := range supp {
+				groups[g] = true
+			}
+		}
+		if i == 0 {
+			primaryGID = account.Gid
+			common = groups
+			continue
+		}
+		for g := range common {
+			if !groups[g] {
+				delete(common, g)
+			}
+		}
+	}
+	chosen := primaryGID
+	if !common[chosen] {
+		if len(common) == 0 {
+			return -1, false, fmt.Errorf("preload sender UIDs %v do not share a common group for socket access", allowedUIDs)
+		}
+		var ids []string
+		for g := range common {
+			ids = append(ids, g)
+		}
+		sort.Strings(ids)
+		chosen = ids[0]
+	}
+	group, err := strconv.Atoi(chosen)
+	if err != nil {
+		return -1, false, fmt.Errorf("preload sender group %q: %w", chosen, err)
+	}
+	return group, true, nil
+}
+
+func ensureSafePreloadDir(directory string) (int, error) {
+	euid := uint32(os.Geteuid())
+	clean := filepath.Clean(directory)
+	// Walk up to find the deepest existing ancestor.
+	existing := clean
+	var missing []string
+	for {
+		info, err := os.Lstat(existing)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				if existing == clean {
+					return -1, fmt.Errorf("preload socket directory must not be a symlink: %s", existing)
+				}
+				st, ok := info.Sys().(*syscall.Stat_t)
+				if !ok || (st.Uid != 0 && st.Uid != euid) {
+					return -1, fmt.Errorf("preload socket ancestor symlink is untrusted: %s", existing)
+				}
+			} else if !info.IsDir() {
+				return -1, fmt.Errorf("preload socket ancestor is not a directory: %s", existing)
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return -1, fmt.Errorf("preload socket directory: %w", err)
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			return -1, fmt.Errorf("preload socket directory: %w", err)
+		}
+		missing = append(missing, filepath.Base(existing))
+		existing = parent
+	}
+	// Create missing subdirectories step-by-step with 0755 so private umask does
+	// not leave newly created intermediate parents 0700 and untraversable.
+	current := existing
+	for i := len(missing) - 1; i >= 0; i-- {
+		next := filepath.Join(current, missing[i])
+		if err := os.Mkdir(next, 0755); err != nil {
+			return -1, fmt.Errorf("preload socket directory: %w", err)
+		}
+		if err := os.Chmod(next, 0755); err != nil {
+			return -1, fmt.Errorf("preload socket directory mode: %w", err)
+		}
+		current = next
+	}
+	// Open the final parent directory without following symlinks and verify ownership
+	// and write permissions so no untrusted user can swap the socket path.
+	dirfd, err := unix.Open(clean, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("preload socket directory: %w", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(dirfd, &st); err != nil {
+		unix.Close(dirfd)
+		return -1, fmt.Errorf("preload socket directory stat: %w", err)
+	}
+	if st.Uid != 0 && st.Uid != euid {
+		unix.Close(dirfd)
+		return -1, fmt.Errorf("preload socket directory %s must be owned by root or collector UID %d", clean, euid)
+	}
+	if st.Mode&0022 != 0 {
+		unix.Close(dirfd)
+		return -1, fmt.Errorf("preload socket directory %s must not be group- or world-writable (mode %04o)", clean, st.Mode&07777)
+	}
+	return dirfd, nil
+}
+
 // The socket is private to the collector UID by default. An explicit UID
 // allowlist opens it to the service account (for example nginx workers running
 // as www-data) and keeps kernel credentials as the first identity check.
@@ -32,48 +166,48 @@ func openPreloadSocket(path string, allowedUIDs []uint32) (*net.UnixConn, error)
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("--openssl-preload-socket must be absolute")
 	}
+	group, hasGroup, err := resolvePreloadSocketGroup(allowedUIDs)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		return nil, fmt.Errorf("preload socket path must not exist: %s", path)
 	}
 	directory := filepath.Dir(path)
-	if _, err := os.Stat(directory); os.IsNotExist(err) {
-		if err := os.MkdirAll(directory, 0755); err != nil {
-			return nil, fmt.Errorf("preload socket directory: %w", err)
-		}
-		// The collector runs with a private umask; the socket parent must stay
-		// traversable for the allowlisted service account.
-		if err := os.Chmod(directory, 0755); err != nil {
-			return nil, fmt.Errorf("preload socket directory mode: %w", err)
-		}
-	} else if err != nil {
-		return nil, fmt.Errorf("preload socket directory: %w", err)
-	}
+	base := filepath.Base(path)
 	// Existing directory permissions belong to the operator. The UID opt-in
 	// grants access to the socket; it must not expose a private parent directory.
+	dirfd, err := ensureSafePreloadDir(directory)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(dirfd)
 	connection, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
 	if err != nil {
 		return nil, err
 	}
-	cleanup := func(err error) (*net.UnixConn, error) { connection.Close(); os.Remove(path); return nil, err }
-	mode := os.FileMode(0600)
-	if len(allowedUIDs) > 0 {
-		mode = 0660
+	cleanup := func(err error) (*net.UnixConn, error) {
+		connection.Close()
+		_ = unix.Unlinkat(dirfd, base, 0)
+		return nil, err
 	}
-	if err := os.Chmod(path, mode); err != nil {
+	// Verify via anchored dirfd that the bound entry is our own socket, not a symlink.
+	var sockStat unix.Stat_t
+	if err := unix.Fstatat(dirfd, base, &sockStat, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return cleanup(err)
 	}
-	if len(allowedUIDs) > 0 {
-		account, err := user.LookupId(strconv.FormatUint(uint64(allowedUIDs[0]), 10))
-		if err != nil {
-			return cleanup(fmt.Errorf("preload sender UID %d: %w", allowedUIDs[0], err))
-		}
-		group, err := strconv.Atoi(account.Gid)
-		if err != nil {
-			return cleanup(fmt.Errorf("preload sender group for UID %d: %w", allowedUIDs[0], err))
-		}
-		if err := os.Chown(path, -1, group); err != nil {
+	if sockStat.Mode&unix.S_IFMT != unix.S_IFSOCK || sockStat.Uid != uint32(os.Geteuid()) {
+		return cleanup(fmt.Errorf("preload socket %s changed unexpectedly during bind", path))
+	}
+	mode := uint32(0600)
+	if hasGroup {
+		mode = 0660
+		if err := unix.Fchownat(dirfd, base, -1, group, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			return cleanup(err)
 		}
+	}
+	if err := unix.Fchmodat(dirfd, base, mode, 0); err != nil {
+		return cleanup(err)
 	}
 	raw, err := connection.SyscallConn()
 	if err != nil {
