@@ -234,12 +234,12 @@ func TestHTTP2HookByteFragments(t *testing.T) {
 	for _, b := range wire.Bytes() {
 		frames.ingest("hookread", []byte{b}, meta, false, p)
 	}
+	frames.expire(time.Now(), true, p, "")
+	p.finish()
 	rows := readRecords(t, s)
 	if len(rows) != 1 || rows["/fragmented"].Protocol != "HTTP/2.0" {
 		t.Fatalf("rows=%+v stats=%+v h2=%+v protocols=%+v", rows, s.stats, p.h2, frames.http2)
 	}
-	frames.expire(time.Now(), true, p, "")
-	p.finish()
 	if p.h2bytes != 0 {
 		t.Fatal("accounting after expiry", p.h2bytes)
 	}

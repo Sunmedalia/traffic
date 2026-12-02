@@ -84,11 +84,12 @@ func TestPacketDecoderMatchesFullDecoder(t *testing.T) {
 		{"linux-sll2", packetio.LinuxSLL2, sll2(layers.EthernetTypeIPv6, v6), true, true, "2001:db8::4->2001:db8::5"},
 		{"raw-ipv4", uint32(layers.LinkTypeRaw), v4, true, true, "192.0.2.4->192.0.2.5"},
 		{"loopback", uint32(layers.LinkTypeNull), serializePacket(t, &layers.Loopback{Family: layers.ProtocolFamilyIPv4}, ip4(layers.IPProtocolTCP), tcp(), payload), true, true, "192.0.2.4->192.0.2.5"},
-		{"udp", uint32(layers.LinkTypeRaw), serializePacket(t, ip4(layers.IPProtocolUDP), &layers.UDP{SrcPort: 1, DstPort: 2}, payload), false, false, ""},
+		{"udp", uint32(layers.LinkTypeRaw), serializePacket(t, ip4(layers.IPProtocolUDP), &layers.UDP{SrcPort: 1, DstPort: 2}, payload), true, false, ""},
+		{"udp-vxlan-fallback", uint32(layers.LinkTypeRaw), serializePacket(t, ip4(layers.IPProtocolUDP), &layers.UDP{SrcPort: 40000, DstPort: 4789}, payload), false, false, ""},
 		{"ipv6-routing-header", uint32(layers.LinkTypeRaw), v6routing, false, true, "2001:db8::4->2001:db8::5"},
 		{"ipv4-in-ipv6", uint32(layers.LinkTypeRaw), serializePacket(t, ip6(layers.IPProtocolIPv4), ip4(layers.IPProtocolTCP), tcp(), payload), false, true, "2001:db8::4->2001:db8::5"},
 		{"truncated-tcp", uint32(layers.LinkTypeRaw), truncated, false, true, "192.0.2.4->192.0.2.5"},
-		{"sll2-arp", packetio.LinuxSLL2, sll2(layers.EthernetTypeARP, make([]byte, 28)), false, false, ""},
+		{"sll2-arp", packetio.LinuxSLL2, sll2(layers.EthernetTypeARP, make([]byte, 28)), true, false, ""},
 	}
 	d := newPacketDecoder()
 	for _, c := range cases {

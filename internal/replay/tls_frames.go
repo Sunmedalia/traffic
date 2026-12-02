@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -48,6 +49,9 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 		f.touched = map[string]uint64{}
 	}
 	_, known := f.touched[key]
+	if !known && payload[0] == '[' {
+		return nil, false
+	}
 	f.clock++
 	f.touched[key] = f.clock
 	budget := f.byteLimit
@@ -109,6 +113,7 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 	}
 	old := f.buffers[key]
 	if len(old) == 0 && len(payload) > 0 && payload[0] == '[' {
+		delete(f.touched, key)
 		return nil, false
 	}
 	b := append(old, payload...)
@@ -150,17 +155,37 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 	}
 	if len(b) > f.messageCap() {
 		cap := f.messageCap()
+		if expected, ok := f.lengths[key]; ok && expected.bytes > int64(cap) {
+			prefix := bytes.Clone(b[:cap])
+			if int64(len(b)) < expected.bytes {
+				if f.drains == nil {
+					f.drains = map[string]int64{}
+				}
+				f.drains[key] = expected.bytes - int64(len(b))
+				delete(f.lengths, key)
+				f.set(key, prefix)
+				return nil, false
+			}
+			end := int(expected.bytes)
+			if expected.advanceResponse && len(head) > 0 {
+				head = head[1:]
+			}
+			f.remove(key)
+			rest, gap := f.feed(key, b[end:], head...)
+			return append([][]byte{prefix}, rest...), gap
+		}
 		headerEnd := bytes.Index(b, []byte("\r\n\r\n"))
 		contentLength := int64(-1)
 		if headerEnd >= 0 {
 			if bytes.HasPrefix(b, []byte("HTTP/")) {
-				br := bufio.NewReader(bytes.NewReader(b[:headerEnd+4]))
+				br, release := borrowHTTPReader(bytes.NewReader(b[:headerEnd+4]), min(32768, headerEnd+4))
 				if response, err := http.ReadResponse(br, nil); err == nil {
 					contentLength = response.ContentLength
 					if len(head) > 0 && head[0] {
 						contentLength = 0
 					}
 				}
+				release()
 			} else {
 				if request, _, err := session.ParseRequest(b[:headerEnd+4]); err == nil {
 					contentLength = request.ContentLength
@@ -201,21 +226,41 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 				end, separator = bytes.Index(b, []byte("\n\n")), 2
 			}
 			isHead := len(head) > responseIndex && head[responseIndex]
-			expected, known = knownHTTPFrameLength(b[:end+separator], isHead, f.messageCap())
-			if known && expected.bytes <= f.messageCap() {
+			expected, known = knownHTTPFrameLength(b[:end+separator], isHead)
+			if known {
 				if f.lengths == nil {
 					f.lengths = map[string]frameLength{}
 				}
 				f.lengths[key] = expected
-			} else {
-				known = false
 			}
 		}
 		if known {
-			if len(b) < expected.bytes {
+			cap := f.messageCap()
+			if expected.bytes > int64(cap) {
+				if len(b) < cap {
+					break
+				}
+				prefix := bytes.Clone(b[:cap])
+				delete(f.lengths, key)
+				if int64(len(b)) < expected.bytes {
+					if f.drains == nil {
+						f.drains = map[string]int64{}
+					}
+					f.drains[key] = expected.bytes - int64(len(b))
+					f.set(key, prefix)
+					return frames, false
+				}
+				frames = append(frames, prefix)
+				b = b[int(expected.bytes):]
+				if expected.advanceResponse {
+					responseIndex++
+				}
+				continue
+			}
+			if int64(len(b)) < expected.bytes {
 				break
 			}
-			used := expected.bytes
+			used := int(expected.bytes)
 			if used <= 0 {
 				f.remove(key)
 				return frames, true
@@ -236,7 +281,14 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 		reader := bytes.NewReader(b)
 		// Size the reader to hold a whole header block so a request that
 		// net/http rejects can still be framed leniently.
-		br := bufio.NewReaderSize(reader, min(max(len(b), 4096), 32768+4))
+		var br *bufio.Reader
+		var releaseReader func()
+		if len(b) <= 32768 {
+			br, releaseReader = borrowHTTPReader(reader, max(len(b), 4096))
+		} else {
+			br = bufio.NewReaderSize(reader, 32768+4)
+			releaseReader = func() {}
+		}
 		var body io.ReadCloser
 		var err error
 		advanceResponse := false
@@ -259,6 +311,7 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 			}
 		}
 		if err != nil {
+			releaseReader()
 			if strings.Contains(err.Error(), "EOF") {
 				break
 			}
@@ -267,10 +320,12 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 		}
 		_, err = io.Copy(io.Discard, body)
 		body.Close()
+		buffered := br.Buffered()
+		releaseReader()
 		if err != nil {
 			break
 		}
-		used := len(b) - reader.Len() - br.Buffered()
+		used := len(b) - reader.Len() - buffered
 		if used <= 0 {
 			break
 		}
@@ -283,6 +338,10 @@ func (f *Frames) feed(key string, payload []byte, head ...bool) ([][]byte, bool)
 	if len(b) == 0 {
 		f.remove(key)
 	} else {
+		// Compact sliced residual tails so buffered bytes stay proportional to backing capacity.
+		if cap(b) > max(4096, 4*len(b)) {
+			b = bytes.Clone(b)
+		}
 		f.set(key, b)
 	}
 	return frames, false
@@ -323,11 +382,11 @@ func (f *Frames) set(key string, b []byte) {
 // accumulates. Chunked and close-delimited messages retain the standard parser
 // fallback, including all existing recovery/truncation limits.
 type frameLength struct {
-	bytes           int
+	bytes           int64
 	advanceResponse bool
 }
 
-func knownHTTPFrameLength(header []byte, head bool, limit int) (frameLength, bool) {
+func knownHTTPFrameLength(header []byte, head bool) (frameLength, bool) {
 	reader, release := borrowHTTPReader(bytes.NewReader(header), min(32768, len(header)))
 	defer release()
 	length := int64(-1)
@@ -353,8 +412,8 @@ func knownHTTPFrameLength(header []byte, head bool, limit int) (frameLength, boo
 		}
 		length = request.ContentLength
 	}
-	if length < 0 || length > int64(limit) {
+	if length < 0 || length > math.MaxInt64-int64(len(header)) {
 		return frameLength{}, false
 	}
-	return frameLength{len(header) + int(length), advance}, true
+	return frameLength{int64(len(header)) + length, advance}, true
 }

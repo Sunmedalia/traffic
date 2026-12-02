@@ -11,7 +11,38 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 )
+
+var (
+	smallHeadReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, 4096) },
+	}
+	largeHeadReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, 32768) },
+	}
+)
+
+func borrowHeadReader(head []byte) (*bufio.Reader, func()) {
+	src := bytes.NewReader(head)
+	if len(head) <= 4096 {
+		br := smallHeadReaderPool.Get().(*bufio.Reader)
+		br.Reset(src)
+		return br, func() {
+			br.Reset(nil)
+			smallHeadReaderPool.Put(br)
+		}
+	}
+	if len(head) <= 32768 {
+		br := largeHeadReaderPool.Get().(*bufio.Reader)
+		br.Reset(src)
+		return br, func() {
+			br.Reset(nil)
+			largeHeadReaderPool.Put(br)
+		}
+	}
+	return bufio.NewReaderSize(src, len(head)), func() {}
+}
 
 // Integrity reasons attached to requests that net/http rejects. Attack and
 // scanner traffic is often exactly what the strict parser refuses (invalid
@@ -62,11 +93,14 @@ func ReadRequest(br *bufio.Reader) (*http.Request, []string, error) {
 		request, err := http.ReadRequest(br)
 		return request, nil, err
 	}
-	head := bytes.Clone(buffered[:length])
+	request, reasons, err := requestFromHead(buffered[:length], br)
+	if err != nil {
+		return nil, nil, err
+	}
 	if _, err := br.Discard(length); err != nil {
 		return nil, nil, err
 	}
-	return requestFromHead(head, br)
+	return request, reasons, nil
 }
 
 // ParseRequest reads a saved request leniently. Detection and display use it
@@ -81,7 +115,9 @@ func ParseRequest(raw []byte) (*http.Request, []string, error) {
 }
 
 func requestFromHead(head []byte, body *bufio.Reader) (*http.Request, []string, error) {
-	request, err := http.ReadRequest(bufio.NewReaderSize(bytes.NewReader(head), len(head)))
+	headReader, release := borrowHeadReader(head)
+	request, err := http.ReadRequest(headReader)
+	release()
 	var reasons []string
 	if err != nil {
 		if len(head) > maxLenientHeaderBlockLength {

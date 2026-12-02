@@ -1,6 +1,7 @@
 package replay
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -39,6 +40,7 @@ type buildConfig struct {
 	// (a manifest naming no ports) means every port.
 	capturePorts   map[int]bool
 	trustedProxies []netip.Prefix
+	compressBodies bool
 }
 
 type Store struct {
@@ -47,12 +49,14 @@ type Store struct {
 	indexTx                             *sql.Tx
 	indexRead, indexInsert, indexUpdate *sql.Stmt
 	indexBatching                       bool
+	indexBatchOps, indexBatchBytes      int
 	indexOps, indexBytes                int
 	db                                  *sql.DB
 	dir                                 string
 	mu                                  sync.Mutex
 	stats                               Stats
 	fatal                               error
+	cancel                              context.CancelFunc
 	localAddresses                      map[string]bool
 	gaps                                []session.GapEvent
 	config                              buildConfig
@@ -212,7 +216,11 @@ func (s *Store) fail(err error) {
 	if s.fatal == nil {
 		s.fatal = err
 	}
+	cancel := s.cancel
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // Restore a persisted request when its response arrives, keeping pending queues small.
@@ -226,6 +234,15 @@ func (s *Store) restore(record *Transaction) error {
 	var data, request, response []byte
 	if err := s.indexReadRowLocked(reader, record.ID).Scan(&data, &request, &response); err != nil {
 		return err
+	}
+	if s.config.compressBodies {
+		var err error
+		if request, err = index.DecompressBlob(request); err != nil {
+			return err
+		}
+		if response, err = index.DecompressBlob(response); err != nil {
+			return err
+		}
 	}
 	restored, err := decodeStored(data, request, response)
 	if err != nil {

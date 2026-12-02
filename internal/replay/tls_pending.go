@@ -78,11 +78,6 @@ func (f *Frames) ingest(key string, payload []byte, meta frameContext, head bool
 	} else {
 		delete(f.contexts, key)
 	}
-	for existing := range f.contexts {
-		if len(f.buffers[existing]) == 0 && !f.http2[existing] {
-			delete(f.contexts, existing)
-		}
-	}
 	isHTTP2 := f.http2[key]
 	h2Dir := f.http2Dir[key]
 	evicted := f.evicted

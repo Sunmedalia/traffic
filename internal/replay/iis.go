@@ -135,7 +135,7 @@ func (a *iisAssembler) ingest(event iisEvent) error {
 			Method: event.Method, URL: event.URL, Host: headers.Get("Host"), Protocol: event.HTTPVersion,
 		}}
 		a.pending[event.ID] = request
-		return a.save(request, false)
+		return nil
 	}
 	request := a.pending[event.ID]
 	if request == nil {
@@ -171,7 +171,7 @@ func (a *iisAssembler) ingest(event iisEvent) error {
 	case "response":
 		request.transaction.Status = event.Status
 		request.responseHeaders = iisHeaders(event.Headers)
-		return a.save(request, false)
+		return nil
 	case "truncated":
 		request.transaction.Truncated = true
 	case "gap":
